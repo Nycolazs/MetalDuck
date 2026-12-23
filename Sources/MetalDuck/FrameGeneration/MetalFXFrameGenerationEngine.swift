@@ -38,6 +38,7 @@ private struct BlockInterpolateParams {
     var difficultyScale: Float
     var previousDifficultyScale: Float
     var splatOn: Float
+    var guided: Float
 }
 
 /// Builds in-between frames by warping two captures along Vision optical flow.
@@ -59,6 +60,15 @@ final class MetalFXFrameGenerationEngine {
     private let maxBorrowDistance: UInt64 = 2
 
     let visionFlowProvider: VisionFlowProvider
+    /// Apple's interpolation network, a `NeuralFrameGuide`; nil before macOS 26 and on Macs without it.
+    private var guideStorage: AnyObject?
+    private var guidePipeline: MTLComputePipelineState?
+    /// Off with the artifact guard, which leaves everything to optical flow.
+    var usesNetwork = true
+    private var guidedTexture: MTLTexture?
+
+    @available(macOS 26.0, *)
+    var guide: NeuralFrameGuide? { guideStorage as? NeuralFrameGuide }
 
     init(device: MTLDevice, commandQueue: MTLCommandQueue, library: MTLLibrary?) {
         self.device = device
@@ -74,6 +84,12 @@ final class MetalFXFrameGenerationEngine {
         }
 
         self.splatter = FlowSplatter(device: device, library: library)
+        if #available(macOS 26.0, *),
+           let function = library.makeFunction(name: "guideInBetween"),
+           let pipeline = try? device.makeComputePipelineState(function: function) {
+            guidePipeline = pipeline
+            guideStorage = NeuralFrameGuide(device: device, library: library)
+        }
         if splatter == nil {
             PipelineLog.shared.event("generate", "motion splatting unavailable; in-between frames read the motion in place")
         }
@@ -107,7 +123,7 @@ final class MetalFXFrameGenerationEngine {
         } else {
             PipelineLog.shared.event(
                 "generate",
-                "compute pipeline missing. Frame generation can only linearly blend the two buffered captures."
+                "compute pipeline missing. Only captured frames can be shown."
             )
         }
     }
@@ -145,15 +161,25 @@ final class MetalFXFrameGenerationEngine {
     ) -> VisionFlowProvider.FlowFrame? {
         guard isSupported else { return nil }
         blockMotion?.prepare(texture: texture, id: id, commandBuffer: commandBuffer)
+        var isGuided = false
+        if #available(macOS 26.0, *), usesNetwork, let guide {
+            isGuided = guide.prepare(texture: texture, id: id, commandBuffer: commandBuffer)
+        }
+        visionFlowProvider.setGuided(isGuided)
         return visionFlowProvider.encodeFlowFrame(from: texture, id: id, time: time, commandBuffer: commandBuffer)
     }
 
-    /// Starts flow for the pair once `commandBuffer`, which wrote both frames, has finished on the GPU.
+    /// Starts flow for the pair once `commandBuffer`, which wrote both frames, has finished on the
+    /// GPU, and the network's in-betweens for the `moments` (0-1) that output is going to show.
     func requestFlow(
         previous: VisionFlowProvider.FlowFrame,
         next: VisionFlowProvider.FlowFrame,
+        moments: [Double] = [],
         after commandBuffer: MTLCommandBuffer
     ) {
+        if #available(macOS 26.0, *) {
+            guide?.request(previousID: previous.id, nextID: next.id, moments: moments, after: commandBuffer)
+        }
         guard CVPixelBufferGetWidth(previous.pixelBuffer) == CVPixelBufferGetWidth(next.pixelBuffer),
               CVPixelBufferGetHeight(previous.pixelBuffer) == CVPixelBufferGetHeight(next.pixelBuffer) else { return }
         blockMotion?.estimate(previousID: previous.id, nextID: next.id, commandBuffer: commandBuffer)
@@ -164,7 +190,7 @@ final class MetalFXFrameGenerationEngine {
     }
 
     /// Builds the frame at `t` between two buffered captures.
-    /// `.failed` means the caller should linearly blend instead.
+    /// `.failed` means there is nothing to build it from yet.
     func attemptInterpolation(
         commandBuffer: MTLCommandBuffer,
         previous: GenerationFrame,
@@ -173,12 +199,87 @@ final class MetalFXFrameGenerationEngine {
         shotStartID: UInt64 = 0,
         artifactGuard: ArtifactGuard = .balanced
     ) -> FrameInterpolationAttempt {
+        if #available(macOS 26.0, *), artifactGuard != .off, let guidePipeline,
+           let picture = guide?.guide(previousID: previous.id, nextID: next.id, t: t) {
+            // The network keeps large things whole, so the frame can stay at its own moment
+            // instead of being drawn toward a real frame; Strong still calms the hardest pairs.
+            let built = buildFromFlow(
+                commandBuffer: commandBuffer, previous: previous, next: next, t: t, shotStartID: shotStartID,
+                calm: artifactGuard == .strong ? ArtifactGuard.balanced.calmRange : nil, isGuided: true
+            )
+            if let guided = applyGuide(picture, pipeline: guidePipeline, to: built, previous: previous, next: next, t: t, commandBuffer: commandBuffer) {
+                PipelineLog.shared.noteTiming("guided by the network", milliseconds: 0)
+                return guided
+            }
+            return built.attempt
+        }
+        return buildFromFlow(
+            commandBuffer: commandBuffer, previous: previous, next: next, t: t, shotStartID: shotStartID,
+            calm: artifactGuard.calmRange
+        ).attempt
+    }
+
+    @available(macOS 26.0, *)
+    private func applyGuide(
+        _ picture: NeuralFrameGuide.Guide,
+        pipeline: MTLComputePipelineState,
+        to built: (attempt: FrameInterpolationAttempt, motion: MTLTexture?),
+        previous: GenerationFrame,
+        next: GenerationFrame,
+        t: Float,
+        commandBuffer: MTLCommandBuffer
+    ) -> FrameInterpolationAttempt? {
+        let width = next.texture.width, height = next.texture.height
+        guard previous.texture.width == width, previous.texture.height == height else { return nil }
+        if guidedTexture == nil || guidedTexture!.width != width || guidedTexture!.height != height {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: next.texture.pixelFormat, width: width, height: height, mipmapped: false)
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            descriptor.storageMode = .private
+            guidedTexture = device.makeTexture(descriptor: descriptor)
+        }
+        guard let guidedTexture, let encoder = commandBuffer.makeComputeCommandEncoder() else { return nil }
+        var flowFrame: MTLTexture?
+        var size = (width: 0, height: 0, id: next.id)
+        if case .produced(let texture, let flowWidth, let flowHeight, let flowID, _) = built.attempt {
+            flowFrame = texture
+            size = (flowWidth, flowHeight, flowID)
+        }
+        // Must match Present.metal.
+        var params = SIMD2<Float>(picture.phase - t, flowFrame != nil && built.motion != nil ? 1 : 0)
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(previous.texture, index: 0)
+        encoder.setTexture(next.texture, index: 1)
+        encoder.setTexture(flowFrame ?? next.texture, index: 2)
+        encoder.setTexture(picture.luma, index: 3)
+        encoder.setTexture(picture.chroma, index: 4)
+        encoder.setTexture(built.motion ?? picture.luma, index: 5)
+        encoder.setTexture(guidedTexture, index: 6)
+        encoder.setBytes(&params, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+        let threadWidth = pipeline.threadExecutionWidth
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: threadWidth, height: max(1, pipeline.maxTotalThreadsPerThreadgroup / threadWidth), depth: 1)
+        )
+        encoder.endEncoding()
+        commandBuffer.addCompletedHandler { _ in withExtendedLifetime(picture) {} }
+        return .produced(texture: guidedTexture, flowWidth: size.width, flowHeight: size.height, flowFrameID: size.id, latestCaptureID: next.id)
+    }
+
+    private func buildFromFlow(
+        commandBuffer: MTLCommandBuffer,
+        previous: GenerationFrame,
+        next: GenerationFrame,
+        t: Float,
+        shotStartID: UInt64,
+        calm: (from: Float, full: Float)?,
+        isGuided: Bool = false
+    ) -> (attempt: FrameInterpolationAttempt, motion: MTLTexture?) {
         guard let interpolatePipeline else {
-            return .failed("compute pipeline missing")
+            return (.failed("compute pipeline missing"), nil)
         }
         guard previous.texture.width == next.texture.width,
               previous.texture.height == next.texture.height else {
-            return .failed("capture size changed between frames")
+            return (.failed("capture size changed between frames"), nil)
         }
 
         let flow: VisionFlowProvider.FlowResult
@@ -193,13 +294,13 @@ final class MetalFXFrameGenerationEngine {
             flow = nearest
             borrowed = true
         } else {
-            return .failed("no optical flow for this pair yet")
+            return (.failed("no optical flow for this pair yet"), nil)
         }
 
         let width = next.texture.width
         let height = next.texture.height
         guard let output = ensureOutputTexture(width: width, height: height, pixelFormat: next.texture.pixelFormat) else {
-            return .failed("could not encode interpolation")
+            return (.failed("could not encode interpolation"), nil)
         }
 
         if !borrowed,
@@ -237,7 +338,7 @@ final class MetalFXFrameGenerationEngine {
                     backward: fused?.backward ?? flow.backward,
                     gain: fused == nil ? flow.gain : 1,
                     t: t,
-                    calm: artifactGuard.calmRange,
+                    calm: calm,
                     difficulty: gated.difficulty,
                     difficultyScale: gated.difficultyScale,
                     previousDifficulty: before.difficulty,
@@ -246,18 +347,19 @@ final class MetalFXFrameGenerationEngine {
                 )
             }
             guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-                return .failed("could not encode interpolation")
+                return (.failed("could not encode interpolation"), nil)
             }
             var params = BlockInterpolateParams(
                 t: t,
                 visionGain: flow.gain,
                 blockToCapture: blockMotion.blockToCapture(captureWidth: width),
                 matchLimit: 0.10,
-                calmFrom: artifactGuard.calmRange?.from ?? 0,
-                calmFull: artifactGuard.calmRange?.full ?? 0,
+                calmFrom: calm?.from ?? 0,
+                calmFull: calm?.full ?? 0,
                 difficultyScale: gated.difficultyScale,
                 previousDifficultyScale: before.difficultyScale,
-                splatOn: motion == nil ? 0 : 1
+                splatOn: motion == nil ? 0 : 1,
+                guided: isGuided ? 1 : 0
             )
             encoder.setComputePipelineState(blockInterpolatePipeline)
             encoder.setTexture(previous.texture, index: 0)
@@ -282,17 +384,17 @@ final class MetalFXFrameGenerationEngine {
             commandBuffer.addCompletedHandler { _ in
                 withExtendedLifetime(flow) {}
             }
-            return .produced(
+            return (.produced(
                 texture: output,
                 flowWidth: flow.forward.width,
                 flowHeight: flow.forward.height,
                 flowFrameID: flow.nextID,
                 latestCaptureID: next.id
-            )
+            ), motion)
         }
 
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
-            return .failed("could not encode interpolation")
+            return (.failed("could not encode interpolation"), nil)
         }
 
         var params = FlowInterpolateParams(
@@ -321,19 +423,21 @@ final class MetalFXFrameGenerationEngine {
             withExtendedLifetime(flow) {}
         }
 
-        return .produced(
+        return (.produced(
             texture: output,
             flowWidth: flow.forward.width,
             flowHeight: flow.forward.height,
             flowFrameID: flow.nextID,
             latestCaptureID: next.id
-        )
+        ), nil)
     }
 
     func reset() {
         visionFlowProvider.reset()
         blockMotion?.reset()
+        if #available(macOS 26.0, *) { guide?.reset() }
         outputTexture = nil
+        guidedTexture = nil
     }
 
     // MARK: - Private

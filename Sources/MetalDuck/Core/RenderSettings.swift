@@ -259,6 +259,7 @@ final class SettingsStore {
         return settings
     }
 
+    @discardableResult
     func update(action: (inout RenderSettings) -> Void) -> RenderSettings {
         lock.lock()
         defer { lock.unlock() }

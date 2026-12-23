@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controlWindow: NSWindow?
     private var mainViewController: MainViewController?
     private var didBootstrap = false
+    private let steadyDynamicRange = SteadyDynamicRange()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.mainMenu = MainMenu.make()
@@ -36,19 +37,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let initialTarget: CaptureTarget = .window(nil)
 
             let controlWindow = NSWindow(
-                contentRect: NSRect(x: 80, y: 90, width: 1180, height: 880),
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                contentRect: NSRect(x: 80, y: 90, width: 1180, height: 686),
+                styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                 backing: .buffered,
                 defer: false
             )
 
-            controlWindow.minSize = NSSize(width: 1040, height: 400)
             controlWindow.isReleasedWhenClosed = false
             controlWindow.titlebarAppearsTransparent = true
             controlWindow.titleVisibility = .hidden
             controlWindow.isMovableByWindowBackground = true
-            controlWindow.isOpaque = false
-            controlWindow.backgroundColor = .clear
+            // An empty toolbar gives the title bar the height of the profile row, so the window
+            // buttons line up with it.
+            controlWindow.toolbar = NSToolbar()
+            controlWindow.toolbarStyle = .unified
             controlWindow.title = "MetalDuck"
 
             let overlayController = ScalingOverlayController(device: metalContext.device, controlWindow: controlWindow)
@@ -67,10 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
 
             controlWindow.contentViewController = viewController
-            // The panel's constraints fix the height, so size to fit instead of guessing.
-            viewController.view.layoutSubtreeIfNeeded()
-            let fitting = viewController.view.fittingSize.height
-            controlWindow.setContentSize(NSSize(width: 1180, height: fitting))
+            controlWindow.setContentSize(ControlPanelView.contentSize)
             controlWindow.center()
 
             controlWindow.makeKeyAndOrderFront(nil)
@@ -78,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             self.controlWindow = controlWindow
             self.mainViewController = viewController
+            steadyDynamicRange.start()
 
             Task { await viewController.start() }
             requestScreenCapturePermissionIfNeededAsync()

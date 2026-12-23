@@ -12,7 +12,6 @@ struct PipelineLiveStats: Sendable {
     var captureDrops: Int
     var flowLag: Int
     var flowFrames: Int
-    var blendFrames: Int
     var passthroughFrames: Int
     var repeatedFrames: Int
     var visionBusySkipped: Int
@@ -46,7 +45,7 @@ extension Notification.Name {
 ///
 /// Lifecycle changes are written immediately. Counters are folded into one
 /// summary per second so a later read can tell whether frames were really
-/// generated or only blended.
+/// generated.
 final class PipelineLog: @unchecked Sendable {
     static let shared = PipelineLog()
     static let saveFilesKey = "com.metalduck.saveLogFiles"
@@ -57,7 +56,6 @@ final class PipelineLog: @unchecked Sendable {
         case noFrame
         case passthrough
         case flow(t: Float, flowWidth: Int, flowHeight: Int, flowFrameID: UInt64, latestCaptureID: UInt64)
-        case blend(t: Float, reason: String)
         case repeated
     }
 
@@ -87,10 +85,7 @@ final class PipelineLog: @unchecked Sendable {
     private var presentNoFrame = 0
     private var presentPassthrough = 0
     private var presentFlow = 0
-    private var presentBlend = 0
     private var presentRepeated = 0
-    private var blendReasonCounts: [String: Int] = [:]
-    private var lastBlendT = 0.0
     private var lastFlowT = 0.0
     private var lastFlowWidth = 0
     private var lastFlowHeight = 0
@@ -156,10 +151,7 @@ final class PipelineLog: @unchecked Sendable {
         var presentNoFrame: Int
         var presentPassthrough: Int
         var presentFlow: Int
-        var presentBlend: Int
         var presentRepeated: Int
-        var blendReasonCounts: [String: Int]
-        var lastBlendT: Double
         var lastFlowT: Double
         var lastFlowWidth: Int
         var lastFlowHeight: Int
@@ -291,8 +283,8 @@ final class PipelineLog: @unchecked Sendable {
         How to read a one-second summary
           capture      Real frames delivered by ScreenCaptureKit.
           passthrough  A captured frame shown as is: frame generation is off, too few captures are buffered, or t landed on a capture.
-          flow         A new frame built at time t by warping both captures along Vision optical flow (VNGenerateOpticalFlowRequest).
-          blend        Frame generation is on, but flow was not usable. The two captured frames are mixed linearly at time t. This is not motion-compensated generation.
+          flow         A new frame built at time t from both captures: warped along Vision optical flow and, on macOS 26, checked against Apple's interpolation network ("guided by the network" under timing).
+          no in-between  Under timing: the pair had no motion yet, so the nearer real frame was shown.
           repeated     The same captured frame was shown again because no newer capture had arrived.
           no-frame     The render loop ran, but no captured frame was available.
           vision busy  A waiting flow request was replaced by a newer pair because Vision was already busy.
@@ -480,10 +472,6 @@ final class PipelineLog: @unchecked Sendable {
             let lag = Int(latestCaptureID >= flowFrameID ? latestCaptureID - flowFrameID : 0)
             lastFlowLag = lag
             maxFlowLag = max(maxFlowLag, lag)
-        case .blend(let t, let reason):
-            presentBlend += 1
-            lastBlendT = Double(t)
-            blendReasonCounts[reason, default: 0] += 1
         case .repeated:
             presentRepeated += 1
         }
@@ -633,10 +621,7 @@ final class PipelineLog: @unchecked Sendable {
             presentNoFrame: presentNoFrame,
             presentPassthrough: presentPassthrough,
             presentFlow: presentFlow,
-            presentBlend: presentBlend,
             presentRepeated: presentRepeated,
-            blendReasonCounts: blendReasonCounts,
-            lastBlendT: lastBlendT,
             lastFlowT: lastFlowT,
             lastFlowWidth: lastFlowWidth,
             lastFlowHeight: lastFlowHeight,
@@ -685,9 +670,7 @@ final class PipelineLog: @unchecked Sendable {
         presentNoFrame = 0
         presentPassthrough = 0
         presentFlow = 0
-        presentBlend = 0
         presentRepeated = 0
-        blendReasonCounts = [:]
         flowStarted = 0
         flowFinished = 0
         flowSkippedBusy = 0
@@ -718,7 +701,7 @@ final class PipelineLog: @unchecked Sendable {
     private func writeSummary(_ snapshot: Snapshot) {
         let elapsed = snapshot.elapsed
         let captureFPS = Double(snapshot.captureCount) / elapsed
-        let outputCount = snapshot.presentPassthrough + snapshot.presentFlow + snapshot.presentBlend + snapshot.presentRepeated
+        let outputCount = snapshot.presentPassthrough + snapshot.presentFlow + snapshot.presentRepeated
         let outputFPS = Double(outputCount) / elapsed
         let captureIntervalAvg = snapshot.captureIntervalSamples > 0
             ? (snapshot.captureIntervalSum / Double(snapshot.captureIntervalSamples)) * 1000
@@ -727,10 +710,6 @@ final class PipelineLog: @unchecked Sendable {
         let flowAvg = (snapshot.flowFinished + snapshot.flowFailed) > 0
             ? snapshot.flowMillisecondsSum / Double(snapshot.flowFinished + snapshot.flowFailed)
             : 0
-        let blendReasons = snapshot.blendReasonCounts
-            .sorted { $0.value > $1.value }
-            .map { "\($0.key) ×\($0.value)" }
-            .joined(separator: ", ")
         let flowFailures = snapshot.flowFailReasons
             .sorted { $0.value > $1.value }
             .map { "\($0.key) ×\($0.value)" }
@@ -745,7 +724,7 @@ final class PipelineLog: @unchecked Sendable {
                 + (snapshot.repeatsSkipped > 0 ? "  repeats skipped \(snapshot.repeatsSkipped) (same picture as the frame before)" : "")
         )
         lines.append(
-            "output: \(Self.fps(outputFPS)) fps  flow \(snapshot.presentFlow)  blend \(snapshot.presentBlend)  passthrough \(snapshot.presentPassthrough)  repeated \(snapshot.presentRepeated)  no-frame \(snapshot.presentNoFrame)"
+            "output: \(Self.fps(outputFPS)) fps  flow \(snapshot.presentFlow)  passthrough \(snapshot.presentPassthrough)  repeated \(snapshot.presentRepeated)  no-frame \(snapshot.presentNoFrame)"
         )
         let cadence = snapshot.captureCadence
             .sorted { $0.value > $1.value }
@@ -765,11 +744,6 @@ final class PipelineLog: @unchecked Sendable {
         if snapshot.presentFlow > 0 {
             lines.append(
                 "  flow sample: t=\(String(format: "%.2f", snapshot.lastFlowT)) vectors \(snapshot.lastFlowWidth)x\(snapshot.lastFlowHeight) lag \(snapshot.lastFlowLag) captures (max \(snapshot.maxFlowLag))"
-            )
-        }
-        if snapshot.presentBlend > 0 {
-            lines.append(
-                "  blend sample: t=\(String(format: "%.2f", snapshot.lastBlendT)) reasons: \(blendReasons.isEmpty ? "unspecified" : blendReasons)"
             )
         }
         let flowAttempts = snapshot.flowStarted + snapshot.flowSkippedBusy
@@ -800,11 +774,10 @@ final class PipelineLog: @unchecked Sendable {
             date: Date(),
             captureFPS: captureFPS,
             outputFPS: outputFPS,
-            generatedFPS: Double(snapshot.presentFlow + snapshot.presentBlend) / elapsed,
+            generatedFPS: Double(snapshot.presentFlow) / elapsed,
             captureDrops: snapshot.captureDropCount,
             flowLag: snapshot.lastFlowLag,
             flowFrames: snapshot.presentFlow,
-            blendFrames: snapshot.presentBlend,
             passthroughFrames: snapshot.presentPassthrough,
             repeatedFrames: snapshot.presentRepeated,
             visionBusySkipped: snapshot.flowSkippedBusy,
@@ -826,19 +799,19 @@ final class PipelineLog: @unchecked Sendable {
         publish(PipelineLogLine(
             date: Date(),
             category: "summary",
-            message: "\(Self.fps(captureFPS)) → \(Self.fps(outputFPS)) fps · flow \(snapshot.presentFlow) · blend \(snapshot.presentBlend) · \(verdictText)"
+            message: "\(Self.fps(captureFPS)) → \(Self.fps(outputFPS)) fps · flow \(snapshot.presentFlow) · \(verdictText)"
         ))
     }
 
     private func verdict(_ snapshot: Snapshot) -> String {
-        if snapshot.captureCount == 0 && snapshot.presentPassthrough + snapshot.presentFlow + snapshot.presentBlend == 0 {
+        if snapshot.captureCount == 0 && snapshot.presentPassthrough + snapshot.presentFlow == 0 {
             if snapshot.presentNoFrame > 0 || snapshot.drawCount > 0 {
                 return "NOT WORKING — the render loop is running, but ScreenCaptureKit delivered no frames."
             }
             return "IDLE — no capture and no output in this window."
         }
 
-        let newFrames = snapshot.presentFlow + snapshot.presentBlend + snapshot.presentPassthrough
+        let newFrames = snapshot.presentFlow + snapshot.presentPassthrough
         if snapshot.captureCount > 0 && newFrames == 0 && snapshot.presentRepeated == 0 {
             return "NOT WORKING — frames are captured, but none of them were presented."
         }
@@ -850,9 +823,8 @@ final class PipelineLog: @unchecked Sendable {
             return "WORKING — frame generation is off. Output is the captured frame, possibly upscaled."
         }
 
-        if snapshot.presentFlow == 0 && snapshot.presentBlend > 0 {
-            let reason = snapshot.blendReasonCounts.max { $0.value < $1.value }?.key ?? "no flow"
-            return "PARTIAL — frame generation is on, but every new frame was a linear blend (\(reason)). Optical-flow warping did not produce a frame in this window."
+        if snapshot.presentFlow == 0 && snapshot.presentPassthrough > 0 {
+            return "PARTIAL — frame generation is on, but only captured frames were shown. No motion was ready in time to build frames between them."
         }
 
         if snapshot.presentFlow == 0 && snapshot.presentRepeated > 0 {
@@ -863,11 +835,7 @@ final class PipelineLog: @unchecked Sendable {
             return "WORKING, BUT SLOW — optical-flow frames are on screen, and Vision is dropping most new requests because the previous flow is still computing (lag \(snapshot.lastFlowLag) captures)."
         }
 
-        if snapshot.presentBlend > snapshot.presentFlow {
-            return "PARTIAL — some frames are optical-flow warps, but most new frames still fall back to linear blending."
-        }
-
-        return "WORKING — optical-flow warping is producing frames (\(snapshot.presentFlow) flow, \(snapshot.presentBlend) blend, \(snapshot.presentRepeated) repeated)."
+        return "WORKING — optical-flow warping is producing frames (\(snapshot.presentFlow) built, \(snapshot.presentRepeated) repeated)."
     }
 
     private func write(_ message: String, stamped: Bool = true) {
@@ -957,7 +925,7 @@ final class PipelineLog: @unchecked Sendable {
             inserted = 3
         }
         let ceiling = captureFPS * multiplier
-        return "frame generation ON — mode \(settings.frameGenerationMode.rawValue) means about \(inserted) extra sample(s) between captures, output ceiling \(ceiling) fps. Output trails capture by about one capture interval plus the flow time. For each output tick, t places that moment between the two captures around it; flow warps both captures to t, and blend mixes them when flow is missing."
+        return "frame generation ON — mode \(settings.frameGenerationMode.rawValue) means about \(inserted) extra sample(s) between captures, output ceiling \(ceiling) fps. Output trails capture by about one capture interval plus the flow time. For each output tick, t places that moment between the two captures around it; both captures are warped to t."
     }
 
     private static func describe(_ target: CaptureTarget) -> String {
@@ -979,8 +947,6 @@ final class PipelineLog: @unchecked Sendable {
             return "passthrough"
         case .flow:
             return "flow"
-        case .blend:
-            return "blend"
         }
     }
 
@@ -988,8 +954,6 @@ final class PipelineLog: @unchecked Sendable {
         switch label {
         case "flow":
             return "New frames are motion-compensated warps."
-        case "blend":
-            return "New frames are linear mixes, not optical-flow warps."
         case "passthrough":
             return "New frames are the captured image itself."
         default:

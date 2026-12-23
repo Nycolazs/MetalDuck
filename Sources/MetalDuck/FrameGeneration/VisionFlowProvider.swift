@@ -33,9 +33,10 @@ final class VisionFlowProvider: @unchecked Sendable {
         fileprivate let backing: [AnyObject]
     }
 
-    static let maxDimension = 800.0
+    /// Guarded by `lock`.
+    private var flowSize = FlowSizeController()
     private static let maxInFlight = 2
-    private static let keptResults = 6
+    private static let keptResults = 8
 
     private let device: MTLDevice
     private let flowQueue = DispatchQueue(label: "com.metalduck.visionflow", qos: .userInteractive, attributes: .concurrent)
@@ -76,7 +77,7 @@ final class VisionFlowProvider: @unchecked Sendable {
         } else {
             PipelineLog.shared.event(
                 "generate",
-                "Vision optical flow ready on \(device.name): revision \(revision), up to \(Int(Self.maxDimension)) px, forward and backward in parallel, \(Self.maxInFlight) pairs in flight. Frames reach Vision through IOSurface without a CPU copy."
+                "Vision optical flow ready on \(device.name): revision \(revision), up to \(Int(FlowSizeController.sizes[0])) px, forward and backward in parallel, \(Self.maxInFlight) pairs in flight. Frames reach Vision through IOSurface without a CPU copy."
             )
         }
     }
@@ -86,6 +87,13 @@ final class VisionFlowProvider: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         return readyLatency
+    }
+
+    /// Whether the interpolation network guides the in-betweens (see `FlowSizeController`).
+    func setGuided(_ guided: Bool) {
+        os_unfair_lock_lock(&lock)
+        flowSize.isGuided = guided
+        os_unfair_lock_unlock(&lock)
     }
 
     /// Flow computed for exactly this pair of captures.
@@ -112,7 +120,10 @@ final class VisionFlowProvider: @unchecked Sendable {
         time: CFTimeInterval,
         commandBuffer: MTLCommandBuffer
     ) -> FlowFrame? {
-        let scale = min(1.0, Self.maxDimension / Double(max(texture.width, texture.height)))
+        os_unfair_lock_lock(&lock)
+        let maxDimension = flowSize.size
+        os_unfair_lock_unlock(&lock)
+        let scale = min(1.0, maxDimension / Double(max(texture.width, texture.height)))
         let width = max(2, Int((Double(texture.width) * scale).rounded()) & ~1)
         let height = max(2, Int((Double(texture.height) * scale).rounded()) & ~1)
 
@@ -178,6 +189,7 @@ final class VisionFlowProvider: @unchecked Sendable {
             let milliseconds = (finished - started) * 1000
 
             os_unfair_lock_lock(&self.lock)
+            var newSize: Double?
             var following: (FlowFrame, FlowFrame)?
             if generation == self.generation {
                 if case .success(let result) = outcome {
@@ -195,6 +207,13 @@ final class VisionFlowProvider: @unchecked Sendable {
                         }
                         let sorted = self.recentReadyLatencies.sorted()
                         self.readyLatency = sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.9))]
+                        // Only flows of the present size say how that size does.
+                        let width = Double(max(CVPixelBufferGetWidth(next.pixelBuffer), CVPixelBufferGetHeight(next.pixelBuffer)))
+                        if abs(width - self.flowSize.size) < 3 || width < FlowSizeController.sizes.last!,
+                           self.flowSize.note(latency: latency, at: finished) {
+                            newSize = self.flowSize.size
+                            self.recentReadyLatencies.removeAll()
+                        }
                     }
                 }
                 following = self.pending
@@ -206,6 +225,9 @@ final class VisionFlowProvider: @unchecked Sendable {
             let currentGeneration = self.generation
             os_unfair_lock_unlock(&self.lock)
 
+            if let newSize {
+                PipelineLog.shared.event("generate", "optical flow now runs at up to \(Int(newSize)) px, to match how busy the GPU is")
+            }
             switch outcome {
             case .success(let result):
                 PipelineLog.shared.noteFlowFinished(

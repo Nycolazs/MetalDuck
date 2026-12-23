@@ -8,7 +8,7 @@ MetalDuck requires **macOS 15.0+** and **Xcode 16+**.
 
 ```bash
 # Clean and build
-swift build -c release
+swift build -c release --build-system native
 
 # Run the binary
 .build/release/MetalDuck

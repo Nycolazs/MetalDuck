@@ -3,7 +3,7 @@ import CoreGraphics
 import MetalKit
 
 @MainActor
-final class ScalingOverlayController {
+final class ScalingOverlayController: NSObject {
     let mtkView: MTKView
 
     private let outputViewController: OutputViewController
@@ -11,14 +11,22 @@ final class ScalingOverlayController {
     private var outputWindow: NSWindow?
     private var currentScreen: NSScreen?
 
+    /// Whether the captured source is on a visible desktop. Asked when desktops change.
+    var isSourceOnScreen: () -> Bool = { true }
+    private var isShowing = false
+    private var hasPicture = false
+    private var isSourceAway = false
+    private var lastAwayCheck: TimeInterval = 0
+
     init(device: MTLDevice, controlWindow: NSWindow?) {
         self.outputViewController = OutputViewController(device: device)
         self.mtkView = outputViewController.mtkView
         self.controlWindow = controlWindow
-    }
-
-    func attachControlWindow(_ window: NSWindow) {
-        self.controlWindow = window
+        super.init()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(activeSpaceChanged),
+            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
     }
 
     func show(on displayID: CGDirectDisplayID?) {
@@ -41,27 +49,69 @@ final class ScalingOverlayController {
         // another desktop, otherwise covered the screen in black.
         if !window.isVisible {
             window.alphaValue = 0
+            hasPicture = false
         }
+        isShowing = true
         window.orderFrontRegardless()
         outputViewController.setProcessingState(isRunning: true)
     }
 
     func revealPicture() {
-        guard let window = outputWindow, window.isVisible, window.alphaValue < 1 else { return }
-        window.alphaValue = 1
+        hasPicture = true
+        setSourceAway(!isSourceOnScreen())
+        applyVisibility()
     }
 
+    /// Takes the picture off the screen at once, whatever the capture is still doing.
     func hide() {
+        isShowing = false
+        hasPicture = false
+        isSourceAway = false
         outputViewController.setProcessingState(isRunning: false)
+        outputWindow?.alphaValue = 0
         // Simply ordering out is safer than toggling fullscreen during a transition
         outputWindow?.orderOut(nil)
         outputWindow?.level = Self.belowMenus
-        setJoinsFullScreenSpaces(false)
+        // Send it to the window server now, not after the rest of the stop.
+        CATransaction.flush()
+    }
+
+    private func applyVisibility() {
+        guard isShowing, let window = outputWindow else { return }
+        let alpha: CGFloat = hasPicture && !isSourceAway ? 1 : 0
+        if window.alphaValue != alpha {
+            window.alphaValue = alpha
+        }
+    }
+
+    // MARK: - Other desktops
+
+    /// The picture is on every Space, but belongs only over its source. When the user goes to
+    /// another desktop it steps aside, instead of covering that desktop with a frozen frame.
+    private func setSourceAway(_ away: Bool) {
+        guard isShowing, away != isSourceAway else { return }
+        isSourceAway = away
+        PipelineLog.shared.event("capture", away
+            ? "source is on another desktop: picture hidden"
+            : "source is back on this desktop: picture shown")
+        applyVisibility()
+    }
+
+    @objc private func activeSpaceChanged() {
+        setSourceAway(!isSourceOnScreen())
+    }
+
+    /// A full-screen window keeps its size while its Space slides out of view.
+    private static func isSlidingAway(_ rect: CGRect, on screen: NSScreen?) -> Bool {
+        guard let frame = screen?.frame else { return false }
+        return abs(rect.width - frame.width) <= 4 && frame.height - rect.height <= 60 && abs(rect.minX - frame.minX) > 2
     }
 
     func updateFrame(to rect: CGRect) {
         // Run on next runloop to allow window constraints to settle if it just appeared
         DispatchQueue.main.async {
+            // A frame that was already on its way when Stop hid the picture.
+            guard self.isShowing else { return }
             var cocoaRect = rect
             if let primaryScreen = NSScreen.screens.first {
                 cocoaRect.origin.y = primaryScreen.frame.height - rect.maxY
@@ -69,6 +119,19 @@ final class ScalingOverlayController {
             // Add a small safety to prevent impossible sizing from causing errors
             cocoaRect.size.width = max(1.0, cocoaRect.size.width)
             cocoaRect.size.height = max(1.0, cocoaRect.size.height)
+
+            if Self.isSlidingAway(cocoaRect, on: self.currentScreen) {
+                self.setSourceAway(true)
+                return
+            }
+            if self.isSourceAway {
+                // A window on a hidden desktop keeps reporting its old place, so ask.
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - self.lastAwayCheck > 0.1 else { return }
+                self.lastAwayCheck = now
+                guard self.isSourceOnScreen() else { return }
+                self.setSourceAway(false)
+            }
 
             // A full-screen source fills the display (below the notch on MacBooks with one).
             // Cover exactly what it covers, and sit under the Dock and menu bar so they
@@ -93,9 +156,8 @@ final class ScalingOverlayController {
             guard let window = self.outputWindow else { return }
             if window.level != level {
                 window.level = level
-                self.setJoinsFullScreenSpaces(fullScreen)
                 PipelineLog.shared.event("capture", fullScreen
-                    ? "source is full screen: overlay joins its Space and covers it, under the Dock and menu bar"
+                    ? "source is full screen: overlay covers it, under the Dock and menu bar"
                     : "source left full screen: overlay back above ordinary windows")
             }
             if window.frame != cocoaRect {
@@ -113,20 +175,6 @@ final class ScalingOverlayController {
         let topGap = frame.maxY - rect.maxY
         return abs(rect.minX - frame.minX) <= 2 && abs(rect.width - frame.width) <= 4 &&
             abs(rect.minY - frame.minY) <= 2 && topGap >= -2 && topGap <= 60
-    }
-
-    /// macOS only lets another app's window into a full-screen Space when that app runs
-    /// as a menu-bar (accessory) app. While the source is full screen, MetalDuck does:
-    /// its Dock icon steps aside, and the menu-bar item stays for Stop.
-    private func setJoinsFullScreenSpaces(_ joins: Bool) {
-        let policy: NSApplication.ActivationPolicy = joins ? .accessory : .regular
-        guard NSApp.activationPolicy() != policy else { return }
-        NSApp.setActivationPolicy(policy)
-        // Re-show the picture only when joining a full-screen Space. On the way out the
-        // window may already be hidden (Stop); bringing it back left a black screen.
-        if joins, let window = outputWindow, window.isVisible {
-            window.orderFrontRegardless()
-        }
     }
 
     /// Popup menus are 101. Stay above the game, Dock, and ordinary windows, but under every menu.
@@ -181,7 +229,9 @@ final class ScalingOverlayController {
 
         // A non-activating panel: macOS only shows another app's window inside a
         // full-screen Space when it is a panel marked as a full-screen auxiliary. A plain
-        // window stayed on the desktop while the video played full screen.
+        // window stayed on the desktop while the video played full screen. The panel alone is
+        // enough: switching the app to accessory and back as well made macOS jump between
+        // desktops.
         let window = OverlayPanel(
             contentRect: Self.defaultOutputFrame(for: screen),
             styleMask: [.borderless, .nonactivatingPanel],

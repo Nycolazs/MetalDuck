@@ -44,11 +44,6 @@ final class ShortcutManager {
         register(keyCode: UInt32(keyCode), modifiers: modifiers, id: Self.userID, into: &userHotKey)
     }
 
-    func stopMonitoring() {
-        unregister(&userHotKey)
-        unregister(&panicHotKey)
-    }
-
     fileprivate func fire(_ id: UInt32) {
         if id == Self.panicID {
             onPanic?()

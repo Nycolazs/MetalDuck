@@ -18,7 +18,6 @@ struct CaptureSourceCatalog {
     let displays: [CaptureDisplaySource]
     let windows: [CaptureWindowSource]
 
-    static let empty = CaptureSourceCatalog(displays: [], windows: [])
 }
 
 enum CaptureSourceCatalogProvider {

@@ -142,21 +142,6 @@ final class ProfileManager {
         return profile
     }
     
-    func updateActiveProfile(settings: RenderSettings? = nil, capture: CaptureConfiguration? = nil) {
-        guard let index = profiles.firstIndex(where: { $0.id == activeProfileId }) else { return }
-        
-        if let settings {
-            profiles[index].settings = settings
-        }
-        if let capture {
-            profiles[index].capture = capture
-        }
-        
-        if !profiles[index].isBuiltIn {
-            saveCustomProfiles()
-        }
-    }
-    
     /// Renames a non-built-in profile.
     func renameProfile(id: UUID, newName: String) {
         guard let index = profiles.firstIndex(where: { $0.id == id }), !profiles[index].isBuiltIn else { return }

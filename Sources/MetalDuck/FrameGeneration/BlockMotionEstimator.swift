@@ -61,9 +61,15 @@ final class BlockMotionEstimator {
 
     /// A block whose best match still differs by more than this (mean luma, 0-1) is unmatched.
     private static let poorMatchCost: Float = 0.04
-    /// Share of unmatched blocks above which two captures are not related by motion at all.
-    /// Ordinary motion left 1-7% unmatched in tests; cuts 56-66%; a flash 98%.
-    private static let unrelatedShare = 0.35
+    /// Share of the changed blocks left unmatched above which a pair may be a cut. In tests on
+    /// real footage ordinary motion left 0-4%, a 230 px per frame pan 15-37%, and cuts 40-97%.
+    private static let cutShare = 0.38
+    /// A cut happens once; fast action goes on. Below this share, a pair is a cut only when it
+    /// matches clearly worse than the pairs just before it. Taking every hard pair of an action
+    /// scene for a cut froze the scene at the video's own rate.
+    private static let certainCutShare = 0.65
+    /// Changes smaller than this share of the picture (a subtitle, a button) are not cuts.
+    private static let leastCutArea = 0.12
 
     // Must match Present.metal.
     private struct SearchParams {
@@ -73,8 +79,8 @@ final class BlockMotionEstimator {
         var candidateScale: Int32
     }
 
-    private static let keptFrames = 6
-    private static let keptPairs = 6
+    private static let keptFrames = 8
+    private static let keptPairs = 8
     /// Block edge, in pixels of its level; also the threadgroup layout of the coarse search.
     private static let blockSize = 8
 
@@ -229,9 +235,9 @@ final class BlockMotionEstimator {
         }
 
         // How much of the picture the motion explains, for `pairIsUnrelated`.
-        let counts = device.makeBuffer(length: 4 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
+        let counts = device.makeBuffer(length: 5 * MemoryLayout<UInt32>.stride, options: .storageModeShared)
         if let counts {
-            counts.contents().initializeMemory(as: UInt32.self, repeating: 0, count: 4)
+            counts.contents().initializeMemory(as: UInt32.self, repeating: 0, count: 5)
             var poorCost = Self.poorMatchCost
             encoder.setComputePipelineState(matchStats)
             // The refined field, before the checks clear the texture of unreliable blocks.
@@ -353,19 +359,33 @@ final class BlockMotionEstimator {
               let counts = pairs[index].matchCounts else { return nil }
         let values = counts.contents().assumingMemoryBound(to: UInt32.self)
         let total = Double(values[0])
-        let detailed = Double(values[2])
+        let changed = Double(values[1])
+        let detailed = Double(values[3])
         guard total > 0 else { return nil }
         // Judge by the blocks with detail: plain areas match any motion and would dilute a
         // cut between two dark shots. A picture with almost no detail (black to white) is
-        // judged on all of it.
-        let share = detailed >= total * 0.1 ? Double(values[3]) / detailed : Double(values[1]) / total
-        let verdict = share > Self.unrelatedShare
+        // judged on all that changed.
+        let share: Double
+        if changed < total * Self.leastCutArea {
+            share = 0
+        } else if detailed >= changed * 0.1 {
+            share = Double(values[4]) / detailed
+        } else {
+            share = Double(values[2]) / changed
+        }
+        // The few pairs before, not only the last: captures of a slower video repeat a picture
+        // now and then, and after such a still pair any motion looks sudden.
+        let before = pairs[..<index].suffix(3).compactMap(\.unmatchedShare).max() ?? 0
+        // Where most of the picture stays put, the part that changes may be one large fast thing
+        // in front of a still background, and that goes on for more than one pair.
+        let isWholePicture = changed > total * 0.5
+        let verdict = (share > Self.certainCutShare && isWholePicture) || (share > Self.cutShare && share > before * 1.8)
         pairs[index].unrelated = verdict
         pairs[index].unmatchedShare = share
         return verdict
     }
 
-    /// The share of blocks the motion could not match, once `pairIsUnrelated` has decided.
+    /// The share of changed blocks the motion could not match, once `pairIsUnrelated` has decided.
     func unmatchedShare(previousID: UInt64, nextID: UInt64) -> Double? {
         pairs.first(where: { $0.previousID == previousID && $0.nextID == nextID })?.unmatchedShare
     }

@@ -9,7 +9,6 @@ private struct PresentUniforms {
     var contentScale: SIMD2<Float>
     var texelSize: SIMD2<Float>
     var sharpness: Float
-    var blendFactor: Float
 }
 
 struct RendererStats {
@@ -59,9 +58,7 @@ final class RendererCoordinator: NSObject {
     private var generatedFrameCounter: Int = 0
     private var fpsWindowStart: CFTimeInterval = CACurrentMediaTime()
 
-
     private var upscaledScratchTexture: MTLTexture?
-    private var secondaryUpscaledScratchTexture: MTLTexture?
     private var currentFrameTexture: MTLTexture?
 
     /// A capture copied into a staging slot, kept so output can trail capture by a fixed delay.
@@ -74,13 +71,17 @@ final class RendererCoordinator: NSObject {
         let newShot: Bool
     }
 
-    private static let stagingSlots = 5
+    private static let stagingSlots = 7
     /// Longer gaps mean the source was idle; only the last stretch of them is interpolated.
     private static let maxInterpolationSpan: Double = 0.1
+    /// After a longer gap the source has moved on (it was paused, or macOS stalled), and motion
+    /// between the two captures would be a guess. Animation held for three film frames is 125 ms.
+    private static let longestBridgedGap: Double = 0.25
     private var stagedFrameTextures: [MTLTexture?] = Array(repeating: nil, count: stagingSlots)
     private var stagedFrameWriteIndex: Int = 0
     private var bufferedFrames: [BufferedFrame] = []
     private var nextFrameID: UInt64 = 0
+    private var capturesThisSession = 0
     private var captureInterval: Double = 1.0 / 60.0
     private var recentCaptureIntervals: [Double] = []
     private var cadence = CadenceTracker()
@@ -161,10 +162,6 @@ final class RendererCoordinator: NSObject {
         running
     }
 
-    var currentCaptureConfiguration: CaptureConfiguration {
-        captureConfiguration
-    }
-
     @MainActor
     func start() async throws {
         // Draw the clear colour while the stream spins up, as before.
@@ -192,6 +189,8 @@ final class RendererCoordinator: NSObject {
             target: activeCaptureTarget
         )
     }
+
+    var capturedWindowID: CGWindowID? { captureService.capturedWindowID }
 
     @MainActor
     func stop() async {
@@ -382,7 +381,6 @@ final class RendererCoordinator: NSObject {
 
     private func resetFrameState() {
         upscaledScratchTexture = nil
-        secondaryUpscaledScratchTexture = nil
         stagedFrameTextures = Array(repeating: nil, count: Self.stagingSlots)
         stagedFrameWriteIndex = 0
         bufferedFrames.removeAll()
@@ -390,6 +388,7 @@ final class RendererCoordinator: NSObject {
         recentCaptureIntervals.removeAll()
         cadence.reset()
         presentationDelay = 0
+        capturesThisSession = 0
         lastShownFrameID = nil
         currentFrameTexture = nil
         lastInputTexture = nil
@@ -485,7 +484,6 @@ struct PresentUniforms {
     float2 contentScale;
     float2 texelSize;
     float sharpness;
-    float blendFactor;
 };
 
 struct VertexOut {
@@ -516,41 +514,25 @@ vertex VertexOut vertexFullscreen(uint vertexID [[vertex_id]], constant PresentU
 
 fragment float4 fragmentPresent(
     VertexOut in [[stage_in]],
-    texture2d<float> sourceTextureA [[texture(0)]],
-    texture2d<float> sourceTextureB [[texture(1)]],
+    texture2d<float> source [[texture(0)]],
     sampler sourceSampler [[sampler(0)]],
     constant PresentUniforms &uniforms [[buffer(0)]]
 ) {
     float2 uv = saturate(in.uv);
-    float blendFactor = saturate(uniforms.blendFactor);
-    float3 centerA = sourceTextureA.sample(sourceSampler, uv).rgb;
-    float3 centerB = sourceTextureB.sample(sourceSampler, uv).rgb;
-    float3 center = mix(centerA, centerB, blendFactor);
-
+    float3 center = source.sample(sourceSampler, uv).rgb;
     if (uniforms.sharpness <= 0.001) {
         return float4(center, 1.0);
     }
 
     float2 tx = uniforms.texelSize;
-    float3 northA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
-    float3 southA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
-    float3 eastA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
-    float3 westA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
-
-    float3 northB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
-    float3 southB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
-    float3 eastB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
-    float3 westB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
-
-    float3 north = mix(northA, northB, blendFactor);
-    float3 south = mix(southA, southB, blendFactor);
-    float3 east = mix(eastA, eastB, blendFactor);
-    float3 west = mix(westA, westB, blendFactor);
+    float3 north = source.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
+    float3 south = source.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
+    float3 east = source.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
+    float3 west = source.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
     float3 neighbors = (north + south + east + west) * 0.25;
     float amount = uniforms.sharpness * 1.35;
     float3 sharpened = center + (center - neighbors) * amount;
-    float3 color = clamp(sharpened, float3(0.0), float3(1.0));
-    return float4(color, 1.0);
+    return float4(clamp(sharpened, float3(0.0), float3(1.0)), 1.0);
 }
 """
     }
@@ -628,14 +610,12 @@ fragment float4 fragmentPresent(
                 1.0 / Float(max(1, sourceTexture.width)),
                 1.0 / Float(max(1, sourceTexture.height))
             ),
-            sharpness: 0.0,
-            blendFactor: 0.0
+            sharpness: 0.0
         )
 
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<PresentUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<PresentUniforms>.stride, index: 0)
         encoder.setFragmentTexture(sourceTexture, index: 0)
-        encoder.setFragmentTexture(sourceTexture, index: 1)
 
         let sampler = samplingMode == .nearest ? nearestSampler : linearSampler
         encoder.setFragmentSamplerState(sampler, index: 0)
@@ -706,6 +686,11 @@ fragment float4 fragmentPresent(
         }
 
         nextFrameID &+= 1
+        capturesThisSession += 1
+        let settings = settingsStore.snapshot()
+        // Lossless FG finds its own motion, so flow and the network only serve MetalDuck's engine.
+        let isLossless = losslessEngine != nil && settings.frameGenerationEngine == .lossless
+        frameGenerationEngine.usesNetwork = !isLossless && settings.artifactGuard != .off
         let flowFrame = frameGenerationEngine.prepareFlowFrame(
             from: writeTexture,
             id: nextFrameID,
@@ -714,10 +699,11 @@ fragment float4 fragmentPresent(
         )
         if frame.startsNewShot {
             PipelineLog.shared.noteTiming("cuts between shots", milliseconds: 0)
-        } else if let flowFrame, let previousFlowFrame = bufferedFrames.last?.flowFrame,
-                  !(losslessEngine != nil && settingsStore.snapshot().frameGenerationEngine == .lossless) {
-            // Lossless FG finds its own motion, so Vision's flow is only needed for MetalDuck's engine.
-            frameGenerationEngine.requestFlow(previous: previousFlowFrame, next: flowFrame, after: commandBuffer)
+        } else if !isLossless, let flowFrame, let previous = bufferedFrames.last, let previousFlowFrame = previous.flowFrame {
+            frameGenerationEngine.requestFlow(
+                previous: previousFlowFrame, next: flowFrame,
+                moments: momentsToShow(from: previous.time, to: time), after: commandBuffer
+            )
         }
 
         bufferedFrames.append(BufferedFrame(
@@ -733,6 +719,22 @@ fragment float4 fragmentPresent(
         stagedFrameWriteIndex = (slot + 1) % Self.stagingSlots
         currentFrameTexture = writeTexture
         return writeTexture
+    }
+
+    /// The moments (0-1) between two captures at which output will draw, going by its present pace.
+    private func momentsToShow(from older: CFTimeInterval, to newer: CFTimeInterval) -> [Double] {
+        guard linkFrameRate > 0, presentationDelay > 0, targetPresentTime > 0 else { return [] }
+        let start = max(older, newer - Self.maxInterpolationSpan)
+        let tick = 1 / Double(min(linkFrameRate, screenMaxFPS))
+        let shownNow = targetPresentTime - presentationDelay
+        var moment = shownNow + max(((start - shownNow) / tick).rounded(.up), 0) * tick
+        var moments: [Double] = []
+        while moment < newer, moments.count < 12 {
+            let t = (moment - start) / max(newer - start, 0.001)
+            if t > 0.03, t < 0.97 { moments.append(t) }
+            moment += tick
+        }
+        return moments
     }
 
     /// Capture time on the host clock. ScreenCaptureKit stamps frames with it; anything else
@@ -917,22 +919,26 @@ fragment float4 fragmentPresent(
         }
     }
 
-    private func resolvePresentationTextures(
+    private func resolvePresentation(
         commandBuffer: MTLCommandBuffer,
         settings: RenderSettings
-    ) -> (primary: MTLTexture, secondary: MTLTexture, blendFactor: Float, isGenerated: Bool)? {
+    ) -> (texture: MTLTexture, isGenerated: Bool)? {
         guard let currentTexture = currentFrameTexture else { return nil }
         presentedContentTime = latestCaptureTime
 
         guard settings.frameGenerationEnabled, bufferedFrames.count >= 2 else {
             PipelineLog.shared.notePresent(.passthrough)
-            return (currentTexture, currentTexture, 0.0, false)
+            return (currentTexture, false)
         }
 
         // Output trails capture by one interval plus the time flow takes, so the pair around
         // the displayed moment is already captured and usually already has its own flow.
         // The ring only reaches a few captures back, which caps the delay.
-        let flowLatency = min(max(frameGenerationEngine.flowReadyLatency, 0), 0.05)
+        // Flow took 80-100 ms while a browser kept the GPU busy; waiting only 50 ms for it drew
+        // most frames with the motion of the pair before. A new session has no measurement yet
+        // and starts from a guess, since the delay can only drift afterwards.
+        let measuredLatency = frameGenerationEngine.flowReadyLatency
+        let flowLatency = measuredLatency > 0 ? min(measuredLatency, 0.09) : 0.06
         // The frame is timed for when it reaches the screen, which is this far from now.
         // Those captures do not exist yet, so the delay also covers the lead.
         let lead = min(max(targetPresentTime - CACurrentMediaTime(), 0), 0.1)
@@ -943,7 +949,9 @@ fragment float4 fragmentPresent(
         if presentationDelay == 0 || abs(targetDelay - presentationDelay) > 0.15 {
             presentationDelay = targetDelay
         } else {
-            presentationDelay += min(max(targetDelay - presentationDelay, -0.0001), 0.00025)
+            // A session's first moments show how long flow takes here; get there quickly.
+            let isSettling = capturesThisSession < 45
+            presentationDelay += min(max(targetDelay - presentationDelay, -0.0001), isSettling ? 0.0015 : 0.00025)
         }
         let displayTime = targetPresentTime - presentationDelay
 
@@ -951,7 +959,7 @@ fragment float4 fragmentPresent(
               index < bufferedFrames.count - 1 else {
             let shown = displayTime < bufferedFrames[0].time ? bufferedFrames[0] : bufferedFrames[bufferedFrames.count - 1]
             presentedContentTime = shown.time
-            return presentCapturedFrame(shown) ?? (currentTexture, currentTexture, 0.0, false)
+            return presentCapturedFrame(shown) ?? (currentTexture, false)
         }
 
         let older = bufferedFrames[index]
@@ -959,7 +967,7 @@ fragment float4 fragmentPresent(
         guard let olderTexture = stagedFrameTextures[older.slot],
               let newerTexture = stagedFrameTextures[newer.slot] else {
             PipelineLog.shared.notePresent(.passthrough)
-            return (currentTexture, currentTexture, 0.0, false)
+            return (currentTexture, false)
         }
 
         // A cut, or two frames the motion search could not relate at all (a flash, a jump, a
@@ -968,17 +976,17 @@ fragment float4 fragmentPresent(
         // pictures into each other.
         if startsNewShot(older, newer) {
             presentedContentTime = older.time
-            return presentCapturedFrame(older) ?? (olderTexture, olderTexture, 0.0, false)
+            return presentCapturedFrame(older) ?? (olderTexture, false)
         }
 
         presentedContentTime = displayTime
         let start = max(older.time, newer.time - Self.maxInterpolationSpan)
         let t = Float(min(max((displayTime - start) / max(newer.time - start, 0.001), 0), 1))
         if t <= 0.02 {
-            return presentCapturedFrame(older) ?? (olderTexture, olderTexture, 0.0, false)
+            return presentCapturedFrame(older) ?? (olderTexture, false)
         }
         if t >= 0.98 {
-            return presentCapturedFrame(newer) ?? (newerTexture, newerTexture, 0.0, false)
+            return presentCapturedFrame(newer) ?? (newerTexture, false)
         }
         lastShownFrameID = nil
 
@@ -1015,10 +1023,14 @@ fragment float4 fragmentPresent(
                 flowFrameID: flowFrameID,
                 latestCaptureID: latestCaptureID
             ))
-            return (interpolated, interpolated, 0.0, true)
+            return (interpolated, true)
         case .failed(let reason):
-            PipelineLog.shared.notePresent(.blend(t: t, reason: reason))
-            return (olderTexture, newerTexture, t, true)
+            // No motion for this pair yet. Mixing the two captures showed everything that moves
+            // twice, so show the nearer real one.
+            PipelineLog.shared.noteTiming("no in-between: \(reason)", milliseconds: 0)
+            let nearer = t < 0.5 ? older : newer
+            presentedContentTime = nearer.time
+            return presentCapturedFrame(nearer) ?? (olderTexture, false)
         }
     }
 
@@ -1039,7 +1051,7 @@ fragment float4 fragmentPresent(
     }
 
     private func startsNewShot(_ older: BufferedFrame, _ newer: BufferedFrame) -> Bool {
-        if newer.newShot {
+        if newer.newShot || newer.time - older.time > Self.longestBridgedGap {
             return true
         }
         let unrelated = frameGenerationEngine.framesUnrelated(previousID: older.id, nextID: newer.id)
@@ -1078,11 +1090,11 @@ fragment float4 fragmentPresent(
 
     private func presentCapturedFrame(
         _ frame: BufferedFrame
-    ) -> (primary: MTLTexture, secondary: MTLTexture, blendFactor: Float, isGenerated: Bool)? {
+    ) -> (texture: MTLTexture, isGenerated: Bool)? {
         guard let texture = stagedFrameTextures[frame.slot] else { return nil }
         PipelineLog.shared.notePresent(lastShownFrameID == frame.id ? .repeated : .passthrough)
         lastShownFrameID = frame.id
-        return (texture, texture, 0.0, false)
+        return (texture, false)
     }
 
     private func publishStatsIfNeeded(
@@ -1224,7 +1236,7 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             Self.apply(frameRate: targetFPS, to: link)
         }
 
-        guard let presentation = resolvePresentationTextures(
+        guard let presentation = resolvePresentation(
             commandBuffer: commandBuffer,
             settings: settings
         ) else {
@@ -1244,58 +1256,40 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
             Task { @MainActor in callback?() }
         }
 
-        // Now upscale the presentation textures (either the real frame or the generated frame)
+        // Upscale what is shown, a real frame or one built in between.
         let scale = effectiveScale(
             for: settings,
-            inputTexture: presentation.primary,
+            inputTexture: presentation.texture,
             drawableSize: drawableSize
         )
         lastEffectiveScale = scale
         
-        let primaryUpscale = upscaleIfNeeded(
+        let upscaled = upscaleIfNeeded(
             commandBuffer: commandBuffer,
-            inputTexture: presentation.primary,
+            inputTexture: presentation.texture,
             scratchBuffer: &upscaledScratchTexture,
             settings: settings,
             scale: scale
         )
-        let finalPrimary = primaryUpscale.texture
-
-        let finalSecondary: MTLTexture
-        let secondaryFellBack: Bool
-        if presentation.secondary === presentation.primary {
-            finalSecondary = finalPrimary
-            secondaryFellBack = false
-        } else {
-            let secondaryUpscale = upscaleIfNeeded(
-                commandBuffer: commandBuffer,
-                inputTexture: presentation.secondary,
-                scratchBuffer: &secondaryUpscaledScratchTexture,
-                settings: settings,
-                scale: scale
-            )
-            finalSecondary = secondaryUpscale.texture
-            secondaryFellBack = secondaryUpscale.fellBack
-        }
+        let finalTexture = upscaled.texture
 
         let upscaleAlgorithm: String
-        if !primaryUpscale.fellBack,
-           finalPrimary.width == presentation.primary.width,
-           finalPrimary.height == presentation.primary.height {
+        if !upscaled.fellBack,
+           finalTexture.width == presentation.texture.width,
+           finalTexture.height == presentation.texture.height {
             upscaleAlgorithm = "identity"
         } else {
             upscaleAlgorithm = settings.upscalingAlgorithm.rawValue
         }
         PipelineLog.shared.noteUpscale(
             algorithm: upscaleAlgorithm,
-            inputWidth: presentation.primary.width,
-            inputHeight: presentation.primary.height,
-            outputWidth: finalPrimary.width,
-            outputHeight: finalPrimary.height,
-            fellBack: primaryUpscale.fellBack || secondaryFellBack
+            inputWidth: presentation.texture.width,
+            inputHeight: presentation.texture.height,
+            outputWidth: finalTexture.width,
+            outputHeight: finalTexture.height,
+            fellBack: upscaled.fellBack
         )
 
-        
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             commandBuffer.present(drawable)
             commandBuffer.commit()
@@ -1303,30 +1297,28 @@ extension RendererCoordinator: CAMetalDisplayLinkDelegate {
         }
 
         encoder.setRenderPipelineState(renderPipelineState)
-        lastOutputTexture = finalPrimary
+        lastOutputTexture = finalTexture
 
         var uniforms = PresentUniforms(
-            contentScale: presentationScale(sourceTexture: finalPrimary, drawableSize: drawableSize),
+            contentScale: presentationScale(sourceTexture: finalTexture, drawableSize: drawableSize),
             texelSize: SIMD2<Float>(
-                1.0 / Float(max(1, finalPrimary.width)),
-                1.0 / Float(max(1, finalPrimary.height))
+                1.0 / Float(max(1, finalTexture.width)),
+                1.0 / Float(max(1, finalTexture.height))
             ),
-            sharpness: max(0.0, min(settings.sharpness, 1.0)),
-            blendFactor: presentation.blendFactor
+            sharpness: max(0.0, min(settings.sharpness, 1.0))
         )
 
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<PresentUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<PresentUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(finalPrimary, index: 0)
-        encoder.setFragmentTexture(finalSecondary, index: 1)
+        encoder.setFragmentTexture(finalTexture, index: 0)
 
         let sampler = settings.samplingMode == .nearest ? nearestSampler : linearSampler
         encoder.setFragmentSamplerState(sampler, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 
-        let inputForStats = lastInputTexture ?? presentation.primary
-        let outputForStats = lastOutputTexture ?? presentation.primary
+        let inputForStats = lastInputTexture ?? presentation.texture
+        let outputForStats = lastOutputTexture ?? presentation.texture
         publishStatsIfNeeded(
             frameGenerationEnabled: settings.frameGenerationEnabled,
             isGeneratedFrame: presentation.isGenerated,

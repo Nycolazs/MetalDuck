@@ -109,3 +109,94 @@ final class StopShortcutViewController: NSViewController {
         dismiss(nil)
     }
 }
+
+final class ShortcutRecorderField: NSButton {
+    var onShortcutChanged: ((ShortcutSettings) -> Void)?
+
+    var isRecording = false {
+        didSet {
+            updateAppearance()
+            if isRecording {
+                window?.makeFirstResponder(self)
+            }
+        }
+    }
+
+    var shortcut: ShortcutSettings? {
+        didSet { updateAppearance() }
+    }
+
+    override var isEnabled: Bool {
+        didSet { updateAppearance() }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        bezelStyle = .push
+        controlSize = .large
+        setButtonType(.momentaryPushIn)
+        font = GlassFont.value
+        heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func updateAppearance() {
+        if isRecording {
+            title = "Press a shortcut…"
+            bezelColor = .controlAccentColor
+            contentTintColor = .white
+        } else if let shortcut, shortcut.keyCode != nil {
+            title = shortcut.displayString
+            bezelColor = nil
+            contentTintColor = nil
+        } else {
+            title = "Record Shortcut"
+            bezelColor = nil
+            contentTintColor = .secondaryLabelColor
+        }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        isRecording = false
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isRecording else {
+            super.keyDown(with: event)
+            return
+        }
+
+        if event.keyCode == 53 {
+            isRecording = false
+        } else if let recorded = ShortcutSettings(recording: event) {
+            shortcut = recorded
+            onShortcutChanged?(recorded)
+            isRecording = false
+        }
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+}
+
+extension ShortcutSettings {
+    /// The shortcut a key press stands for: Delete clears it, and a plain key needs a modifier
+    /// unless it is a function key. Nil when the press cannot be a shortcut.
+    init?(recording event: NSEvent) {
+        let code = event.keyCode
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if code == 51 || code == 117 {
+            self.init(enabled: true, keyCode: nil, modifiers: 0)
+            return
+        }
+        let isFunctionKey = (122...131).contains(code) || (96...101).contains(code) || (103...111).contains(code)
+        guard !modifiers.isEmpty || isFunctionKey else { return nil }
+        self.init(enabled: true, keyCode: Int(code), modifiers: modifiers.rawValue)
+    }
+}

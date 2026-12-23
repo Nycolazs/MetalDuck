@@ -20,8 +20,6 @@ final class MainViewController: NSViewController {
     private let menuBar = MenuBarController()
     private let outsideClickDismisser = OutsideClickDismisser()
 
-    private var currentProcessObservation: NSKeyValueObservation?
-
     private var autoRecoveryAttemptCount = 0
     private var lastAutoRecoveryTime: CFTimeInterval = 0
 
@@ -76,7 +74,7 @@ final class MainViewController: NSViewController {
     }
 
     override func loadView() {
-        let rootView = NSView(frame: NSRect(x: 0, y: 0, width: 1180, height: 880))
+        let rootView = NSView(frame: NSRect(origin: .zero, size: ControlPanelView.contentSize))
         rootView.addSubview(controlPanel)
         controlPanel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -126,11 +124,28 @@ final class MainViewController: NSViewController {
         updateWindowTitle()
         setupShortcutManager()
         #if DEBUG
+        showPageFromEnvironmentForTesting()
         startFromEnvironmentForTesting()
         #endif
     }
 
     #if DEBUG
+    /// Debug builds only: `METALDUCK_PAGE=monitor|guide|settings` opens that page at launch,
+    /// and `METALDUCK_APPEARANCE=light|dark` overrides the system's appearance.
+    private func showPageFromEnvironmentForTesting() {
+        switch ProcessInfo.processInfo.environment["METALDUCK_APPEARANCE"] {
+        case "light": NSApplication.shared.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApplication.shared.appearance = NSAppearance(named: .darkAqua)
+        default: break
+        }
+        switch ProcessInfo.processInfo.environment["METALDUCK_PAGE"] {
+        case "monitor": controlPanel.showForTesting(.monitor)
+        case "guide": controlPanel.showForTesting(.guide)
+        case "settings": controlPanel.showForTesting(.settings)
+        default: break
+        }
+    }
+
     /// Debug builds only: `METALDUCK_AUTOSTART=<part of a window title>` picks that window and
     /// starts, and `METALDUCK_AUTOSTOP=<seconds>` stops again, so a run can be measured unattended.
     private func startFromEnvironmentForTesting() {
@@ -194,6 +209,7 @@ final class MainViewController: NSViewController {
     }
 
     private func refreshSafetyHint() {
+        controlPanel.setShortcut(settingsStore.shortcut)
         menuBar.setHint(Self.safetyHint(settingsStore.shortcut))
     }
 
@@ -232,12 +248,12 @@ final class MainViewController: NSViewController {
 
     func stop() async {
         RunGuard.shared.disarm()
+        overlayController.hide()
         await renderer.stop()
         DispatchQueue.main.async { [weak self] in
             self?.controlPanel.setRunning(false)
             self?.menuBar.setRunning(false)
             self?.controlPanel.setStatus("Stopped")
-            self?.overlayController.hide()
             self?.updateWindowTitle()
         }
     }
@@ -257,6 +273,12 @@ final class MainViewController: NSViewController {
             DispatchQueue.main.async {
                 self?.handleRendererError(error)
             }
+        }
+
+        overlayController.isSourceOnScreen = { [weak self] in
+            guard let id = self?.renderer.capturedWindowID else { return true }
+            let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
+            return info?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
         }
 
         renderer.onFirstFrame = { [weak self] in
@@ -424,7 +446,7 @@ final class MainViewController: NSViewController {
     private func updateRenderSettings(syncUI: Bool = false, _ mutate: (inout RenderSettings) -> Void) {
         let updated = settingsStore.update(action: mutate)
         if syncUI {
-            controlPanel.apply(settings: updated, capture: captureConfiguration, profileName: profileManager.activeProfile.name)
+            controlPanel.apply(settings: updated, capture: captureConfiguration)
         }
         updateWindowTitle()
     }
@@ -559,11 +581,7 @@ final class MainViewController: NSViewController {
         applySettings(profile.settings)
         applyCaptureConfiguration(profile.capture)
         alignOutputTarget(syncUI: false)
-        controlPanel.apply(
-            settings: settingsStore.snapshot(),
-            capture: profile.capture,
-            profileName: profile.name
-        )
+        controlPanel.apply(settings: settingsStore.snapshot(), capture: profile.capture)
         updateWindowTitle()
     }
 
@@ -607,8 +625,8 @@ final class MainViewController: NSViewController {
             } else {
                 controlPanelDidPressStart(controlPanel)
             }
-        case "\u{1b}" where controlPanel.page == .monitor:
-            controlPanel.showPage(.controls)
+        case "\u{1b}" where controlPanel.page != .controls:
+            controlPanel.showControls()
         default:
             super.keyDown(with: event)
         }
@@ -659,6 +677,7 @@ extension MainViewController: ControlPanelViewDelegate {
                     panel.setStatus("Running (waiting for frames...)")
                     self.overlayController.setWaitingForFrames(message: "Processing active")
                     self.scheduleCaptureHealthCheck()
+                    self.goToSourceIfElsewhere()
                     self.updateWindowTitle()
                     RunGuard.shared.arm()
                 }
@@ -675,8 +694,22 @@ extension MainViewController: ControlPanelViewDelegate {
         }
     }
 
+    /// Started from MetalDuck's window while the video is full screen on another desktop:
+    /// go there, since that is where the picture appears.
+    private func goToSourceIfElsewhere() {
+        guard !overlayController.isSourceOnScreen(),
+              let id = renderer.capturedWindowID,
+              let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]])?.first,
+              let pid = info[kCGWindowOwnerPID as String] as? pid_t else { return }
+        NSRunningApplication(processIdentifier: pid)?.activate()
+    }
+
     func controlPanelDidPressStop(_ panel: ControlPanelView) {
         RunGuard.shared.disarm()
+        PipelineLog.shared.event("session", "stop pressed")
+        // First, before anything that can take time: the capture may need seconds to end when
+        // macOS is busy, and the last frame stayed over the whole screen until then.
+        overlayController.hide()
         panel.setStatus("Stopping...")
 
         Task { [weak self] in
@@ -685,7 +718,6 @@ extension MainViewController: ControlPanelViewDelegate {
                 panel.setRunning(false)
                 self?.menuBar.setRunning(false)
                 panel.setStatus("Stopped")
-                self?.overlayController.hide()
                 self?.updateWindowTitle()
             }
         }
@@ -726,7 +758,6 @@ extension MainViewController: ControlPanelViewDelegate {
             config.framesPerSecond = fps
         }
         alignOutputTarget(syncUI: false)
-        panel.refreshOutputTarget(captureFPS: fps, settings: settingsStore.snapshot())
         panel.setStatus(outputTargetStatus())
     }
 
@@ -750,19 +781,11 @@ extension MainViewController: ControlPanelViewDelegate {
         panel.setStatus(String(format: "Scale factor: %.2fx", scale))
     }
 
-    func controlPanelDidRequestSettings(_ panel: ControlPanelView) {
-        let settingsVC = SettingsViewController(settingsStore: settingsStore)
-        settingsVC.onShortcutChanged = { [weak self] in
-            self?.refreshSafetyHint()
-        }
-        presentTransientSheet(settingsVC)
+    func controlPanel(_ panel: ControlPanelView, didChangeShortcut shortcut: ShortcutSettings) {
+        settingsStore.shortcut = shortcut
+        ShortcutManager.shared.update(settings: shortcut)
+        refreshSafetyHint()
     }
-
-    func controlPanelDidRequestGuide(_ panel: ControlPanelView) {
-        guard presentedViewControllers?.isEmpty != false else { return }
-        presentTransientSheet(GuideViewController())
-    }
-
 
     func controlPanel(_ panel: ControlPanelView, didToggleMatchOutputResolution enabled: Bool) {
         updateRenderSettings { settings in
@@ -813,12 +836,11 @@ extension MainViewController: ControlPanelViewDelegate {
     }
 
     func controlPanel(_ panel: ControlPanelView, didToggleFrameGeneration enabled: Bool) {
-        let updated = settingsStore.update { settings in
+        settingsStore.update { settings in
             settings.frameGenerationEnabled = enabled
             let capture = max(self.captureConfiguration.framesPerSecond, 1)
             settings.targetPresentationFPS = enabled ? capture * settings.frameGenerationMode.multiplier : capture
         }
-        panel.refreshOutputTarget(captureFPS: captureConfiguration.framesPerSecond, settings: updated)
         panel.setStatus(outputTargetStatus())
     }
 
@@ -875,7 +897,7 @@ extension MainViewController: ControlPanelViewDelegate {
     /// MetalDuck's engine; the choice stays, so the Lossless rows stay open to fix the cause.
     private func prepareLosslessEngine() {
         guard LosslessScalingLibrary.installedSize != nil else {
-            controlPanel.setStatus("Lossless FG needs Lossless.dll: Steam Console downloads it, Import… picks a copy. MetalDuck's engine runs until then.", isError: true)
+            controlPanel.setStatus("Lossless FG needs Lossless.dll. Download it with Open Steam or choose a copy with Import…. MetalDuck's engine runs until then.", isError: true)
             return
         }
         controlPanel.setStatus("Building Lossless FG from Lossless.dll…")
@@ -896,8 +918,7 @@ extension MainViewController: ControlPanelViewDelegate {
         applyProfile(profileManager.activeProfile)
     }
 
-    /// Settings, the stop-shortcut prompt, Monitor and the guide close when the click
-    /// lands on the window around the sheet.
+    /// The stop-shortcut prompt closes when the click lands on the window around the sheet.
     private func presentTransientSheet(_ controller: NSViewController) {
         presentAsSheet(controller)
         outsideClickDismisser.start(controller)
@@ -941,8 +962,8 @@ extension MainViewController: AddProfileViewControllerDelegate {
         dismiss(vc)
         let new = profileManager.createProfile(
             name: name,
-            settings: profileManager.activeProfile.settings,
-            capture: profileManager.activeProfile.capture
+            settings: settingsStore.snapshot(),
+            capture: captureConfiguration
         )
         profileManager.selectProfile(id: new.id)
         controlPanel.setProfiles(profileManager.profiles, activeId: profileManager.activeProfileId)
@@ -960,13 +981,8 @@ extension MainViewController: RenameProfileViewControllerDelegate {
         dismiss(vc)
         profileManager.renameProfile(id: id, newName: name)
         controlPanel.setProfiles(profileManager.profiles, activeId: profileManager.activeProfileId)
-        if profileManager.activeProfileId == id {
-            if let profile = profileManager.profiles.first(where: { $0.id == id }) {
-                controlPanel.apply(settings: profile.settings, capture: profile.capture, profileName: name)
-            }
-        }
     }
-    
+
     func renameProfileViewControllerDidCancel(_ vc: RenameProfileViewController) {
         dismiss(vc)
     }

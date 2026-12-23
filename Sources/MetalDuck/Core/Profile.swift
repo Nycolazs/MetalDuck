@@ -25,7 +25,4 @@ struct Profile: Codable, Identifiable, Equatable {
         self.isBuiltIn = isBuiltIn
     }
 
-    var symbolName: String {
-        symbol ?? "slider.horizontal.3"
-    }
 }

@@ -5,7 +5,6 @@ struct PresentUniforms {
     float2 contentScale;
     float2 texelSize;
     float sharpness;
-    float blendFactor;
 };
 
 struct VertexOut {
@@ -39,45 +38,25 @@ vertex VertexOut vertexFullscreen(uint vertexID [[vertex_id]], constant PresentU
 
 fragment float4 fragmentPresent(
     VertexOut in [[stage_in]],
-    texture2d<float> sourceTextureA [[texture(0)]],
-    texture2d<float> sourceTextureB [[texture(1)]],
+    texture2d<float> source [[texture(0)]],
     sampler sourceSampler [[sampler(0)]],
     constant PresentUniforms &uniforms [[buffer(0)]]
 ) {
     float2 uv = saturate(in.uv);
-
-    float blendFactor = saturate(uniforms.blendFactor);
-    float3 centerA = sourceTextureA.sample(sourceSampler, uv).rgb;
-    float3 centerB = sourceTextureB.sample(sourceSampler, uv).rgb;
-    float3 center = mix(centerA, centerB, blendFactor);
-
+    float3 center = source.sample(sourceSampler, uv).rgb;
     if (uniforms.sharpness <= 0.001) {
         return float4(center, 1.0);
     }
 
     float2 tx = uniforms.texelSize;
-
-    float3 northA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
-    float3 southA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
-    float3 eastA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
-    float3 westA = sourceTextureA.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
-
-    float3 northB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
-    float3 southB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
-    float3 eastB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
-    float3 westB = sourceTextureB.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
-
-    float3 north = mix(northA, northB, blendFactor);
-    float3 south = mix(southA, southB, blendFactor);
-    float3 east = mix(eastA, eastB, blendFactor);
-    float3 west = mix(westA, westB, blendFactor);
-
+    float3 north = source.sample(sourceSampler, saturate(uv + float2(0.0, -tx.y))).rgb;
+    float3 south = source.sample(sourceSampler, saturate(uv + float2(0.0, tx.y))).rgb;
+    float3 east = source.sample(sourceSampler, saturate(uv + float2(tx.x, 0.0))).rgb;
+    float3 west = source.sample(sourceSampler, saturate(uv + float2(-tx.x, 0.0))).rgb;
     float3 neighbors = (north + south + east + west) * 0.25;
     float amount = uniforms.sharpness * 1.35;
-
     float3 sharpened = center + (center - neighbors) * amount;
-    float3 color = clamp(sharpened, float3(0.0), float3(1.0));
-    return float4(color, 1.0);
+    return float4(clamp(sharpened, float3(0.0), float3(1.0)), 1.0);
 }
 
 // =============================================================================
@@ -426,10 +405,14 @@ static inline float blockCostAt(texture2d<float, access::read> a, texture2d<floa
     return sum / float(blockSize * blockSize);
 }
 
-// How much of the picture the block motion explains, from the refined field (.b = best match
-// cost, .a = block texture). Plain blocks match any motion, so they are counted apart:
-// counts[0] = blocks, counts[1] = those whose best match still differs by more than
-// `poorCost` in luma (0-1), counts[2] = blocks with detail, counts[3] = of those, unmatched.
+// How much of what changed the block motion explains, from the refined field (.b = best match
+// cost, .a = block texture). Blocks that stayed as they were are left out: black bars, or the
+// page around a video, say nothing about whether the video cut to another shot. Plain blocks
+// match any motion, so blocks with detail are counted apart, and one of those is unmatched
+// only when it differs by a good part of its own contrast: fine detail caught half a pixel
+// off during a fast pan differs too, but by less.
+// counts[0] = blocks, counts[1] = changed, counts[2] = of those, unmatched,
+// counts[3] = changed with detail, counts[4] = of those, unmatched.
 kernel void blockMatchStats(
     texture2d<float, access::read> field [[texture(0)]],
     device atomic_uint* counts [[buffer(0)]],
@@ -438,13 +421,14 @@ kernel void blockMatchStats(
 ) {
     if (gid.x >= field.get_width() || gid.y >= field.get_height()) return;
     float4 block = field.read(gid);
-    bool poor = block.b > poorCost;
-    bool detailed = block.a > 0.03f;
     atomic_fetch_add_explicit(&counts[0], 1u, memory_order_relaxed);
-    if (poor) atomic_fetch_add_explicit(&counts[1], 1u, memory_order_relaxed);
-    if (detailed) {
-        atomic_fetch_add_explicit(&counts[2], 1u, memory_order_relaxed);
-        if (poor) atomic_fetch_add_explicit(&counts[3], 1u, memory_order_relaxed);
+    if (length(block.rg) < 0.75f && block.b < 0.012f) return;
+    bool poor = block.b > poorCost;
+    atomic_fetch_add_explicit(&counts[1], 1u, memory_order_relaxed);
+    if (poor) atomic_fetch_add_explicit(&counts[2], 1u, memory_order_relaxed);
+    if (block.a > 0.03f) {
+        atomic_fetch_add_explicit(&counts[3], 1u, memory_order_relaxed);
+        if (poor && block.b > 0.5f * block.a) atomic_fetch_add_explicit(&counts[4], 1u, memory_order_relaxed);
     }
 }
 
@@ -794,6 +778,7 @@ struct BlockInterpolateParams {
     float difficultyScale;  // difficulty[0] → share of the picture
     float previousDifficultyScale;  // the same for the pair before
     float splatOn;          // 1 when motionAtT holds the motion at this moment (see splatFlow)
+    float guided;           // 1 when guideInBetween checks the result against the network's picture
 };
 
 static inline float patchError(texture2d<half, access::sample> prev, texture2d<half, access::sample> next,
@@ -886,6 +871,21 @@ static inline half4 splatWarp(texture2d<half, access::sample> prev, texture2d<ha
     return mix(fallback, warped, half(max(motion.z, motion.w)));
 }
 
+/// True where both captures show the same thing here and a few pixels around: the page beside a
+/// video, black bars, a still background. On a desktop that is most of the screen, and nothing
+/// needs building there, unless something passes over the spot between the captures: a fast hand
+/// left background in both, so callers also ask the motion or the network's picture.
+static inline bool standsStill(texture2d<half, access::sample> prev, texture2d<half, access::sample> next,
+                               sampler s, float2 uv, float2 texel) {
+    const float2 spots[5] = { float2(0.0f), float2(4.0f, 2.0f), float2(-2.0f, 4.0f), float2(-4.0f, -2.0f), float2(2.0f, -4.0f) };
+    for (int i = 0; i < 5; i++) {
+        float2 p = uv + spots[i] * texel;
+        half3 d = abs(prev.sample(s, p).rgb - next.sample(s, p).rgb);
+        if (max(d.r, max(d.g, d.b)) > 0.008h) return false;
+    }
+    return true;
+}
+
 /// flowInterpolate where Vision is right; around blocks that move on their own, the motion
 /// per pixel is the candidate that lines up the two captures best (Vision's, the block
 /// vectors around it, Vision's backward), and each side is weighted by whether it can see
@@ -912,6 +912,10 @@ kernel void flowInterpolateBlocks(
     float2 size = float2(width, height);
     float2 texel = 1.0f / size;
     float2 uv = (float2(gid) + 0.5f) * texel;
+    if (params.splatOn > 0.5f && length(motionAtT.sample(s, uv).xy) < 0.25f && standsStill(prev, next, s, uv, texel)) {
+        output.write(prev.sample(s, uv), gid);
+        return;
+    }
     float t = calmedTime(params.t, params.calmFrom, params.calmFull, params.difficultyScale,
                          params.previousDifficultyScale, difficulty, previousDifficulty);
     // Within a few percent of a real frame, the real frame itself: a guess drawn that close
@@ -928,8 +932,14 @@ kernel void flowInterpolateBlocks(
 
     // What flowInterpolate makes of this pixel: the picture everywhere no block moves on its own,
     // and the fallback inside those areas, so their edges never show.
-    half4 visionResult = visionWarp(prev, next, forward, backward, s, uv, t, params.visionGain, flowSize);
     float4 motion = params.splatOn > 0.5f ? motionAtT.sample(s, uv) : float4(0.0f);
+    if (params.guided > 0.5f && params.splatOn > 0.5f) {
+        // The network settles what the search below would, at a fraction of the cost.
+        half4 fallback = t < 0.5f ? prev.sample(s, uv) : next.sample(s, uv);
+        output.write(splatWarp(prev, next, motion, s, uv, t, flowSize, fallback), gid);
+        return;
+    }
+    half4 visionResult = visionWarp(prev, next, forward, backward, s, uv, t, params.visionGain, flowSize);
     half4 base = params.splatOn > 0.5f ? splatWarp(prev, next, motion, s, uv, t, flowSize, visionResult) : visionResult;
     if (gateMask.read(uint2(block)).r < 0.5f) {
         output.write(base, gid);
@@ -1004,4 +1014,120 @@ kernel void flowInterpolateBlocks(
     // block-shaped seams against neighbours warped along a camera pan; Vision's warp does not.
     float trust = 1.0f - smoothstep(params.matchLimit * 2.5f, params.matchLimit * 5.0f, bestError);
     output.write(mix(base, warped, half(trust)), gid);
+}
+
+// =============================================================================
+// The interpolation network as a guide (see NeuralFrameGuide)
+// =============================================================================
+
+// BT.709, video range, 4:2:0, of the gamma-encoded picture as it is.
+kernel void rgbToVideo(
+    texture2d<float, access::sample> source [[texture(0)]],
+    texture2d<float, access::write> luma [[texture(1)]],
+    texture2d<float, access::write> chroma [[texture(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= chroma.get_width() || gid.y >= chroma.get_height()) return;
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 size = float2(luma.get_width(), luma.get_height());
+    float2 spread = 0.25f / size;
+    float3 mean = 0.0f;
+    for (uint y = 0; y < 2; y++) {
+        for (uint x = 0; x < 2; x++) {
+            uint2 p = gid * 2 + uint2(x, y);
+            if (p.x >= luma.get_width() || p.y >= luma.get_height()) continue;
+            float2 uv = (float2(p) + 0.5f) / size;
+            float3 c = 0.25f * (source.sample(s, uv + spread * float2(-1, -1)).rgb + source.sample(s, uv + spread * float2(1, -1)).rgb +
+                                source.sample(s, uv + spread * float2(-1, 1)).rgb + source.sample(s, uv + spread * float2(1, 1)).rgb);
+            mean += c * 0.25f;
+            luma.write(float4((16.0f + 219.0f * dot(c, float3(0.2126f, 0.7152f, 0.0722f))) / 255.0f), p);
+        }
+    }
+    float y = dot(mean, float3(0.2126f, 0.7152f, 0.0722f));
+    chroma.write(float4((128.0f + 224.0f * (mean.b - y) / 1.8556f) / 255.0f, (128.0f + 224.0f * (mean.r - y) / 1.5748f) / 255.0f, 0, 1), gid);
+}
+
+static inline float3 guideColour(texture2d<float, access::sample> luma, texture2d<float, access::sample> chroma, sampler s, float2 uv) {
+    float y = (luma.sample(s, uv).r * 255.0f - 16.0f) / 219.0f;
+    float2 c = (chroma.sample(s, uv).rg * 255.0f - 128.0f) / 224.0f;
+    return float3(y + 1.5748f * c.g, y - 0.1873f * c.r - 0.4681f * c.g, y + 1.8556f * c.r);
+}
+
+struct GuideParams {
+    float early;      // how much later the guide's moment is than the one drawn (-1...1)
+    float hasFlow;    // 1 when `built` and `motionAtT` hold what optical flow made of this moment
+};
+
+static inline float meanAbs(float3 v) {
+    v = abs(v);
+    return (v.r + v.g + v.b) / 3.0f;
+}
+
+/// The network's picture says what belongs where; the sharp pixel comes from whichever of the two
+/// captures (what stands still) and the flow's frame (what moves) agrees with it around this spot.
+/// Torn pieces and holes agree with nothing, and there the network's own soft pixel shows.
+kernel void guideInBetween(
+    texture2d<half, access::sample> prev [[texture(0)]],
+    texture2d<half, access::sample> next [[texture(1)]],
+    texture2d<half, access::sample> built [[texture(2)]],
+    texture2d<float, access::sample> guideLuma [[texture(3)]],
+    texture2d<float, access::sample> guideChroma [[texture(4)]],
+    texture2d<float, access::sample> motionAtT [[texture(5)]],
+    texture2d<float, access::write> output [[texture(6)]],
+    constant GuideParams& params [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= output.get_width() || gid.y >= output.get_height()) return;
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 size = float2(output.get_width(), output.get_height());
+    float2 uv = (float2(gid) + 0.5f) / size;
+    if (standsStill(prev, next, s, uv, 1.0f / size)) {
+        float3 still = float3(prev.sample(s, uv).rgb);
+        float2 around = 6.0f / size;
+        float3 d = 0.0f;
+        for (int i = 0; i < 4; i++) {
+            float2 p = uv + around * float2(i & 1 ? 1.0f : -1.0f, i & 2 ? 1.0f : -1.0f);
+            d += float3(prev.sample(s, p).rgb) - guideColour(guideLuma, guideChroma, s, p);
+        }
+        if (meanAbs(d) * 0.25f < 0.02f) {
+            output.write(float4(still, 1.0f), gid);
+            return;
+        }
+    }
+    // The guide is up to a sixteenth of the way off this moment: read it where this spot's
+    // motion has taken it by then.
+    float2 shift = 0.0f;
+    if (params.hasFlow > 0.5f) {
+        shift = motionAtT.sample(s, uv).xy * params.early / float2(motionAtT.get_width(), motionAtT.get_height());
+    }
+    const float2 spots[5] = { float2(0.0f), float2(1.0f, 0.6f), float2(-0.6f, 1.0f), float2(-1.0f, -0.6f), float2(0.6f, -1.0f) };
+    float2 spacing = 5.0f / size * (size.x / 1792.0f);
+    float3 here[3], guideHere = 0.0f;
+    float3 sums[3] = { 0.0f, 0.0f, 0.0f };
+    float3 errors = 0.0f;
+    // Both the mean difference (what a soft guide can judge) and the spots' own count.
+    for (int i = 0; i < 5; i++) {
+        float2 p = uv + spots[i] * spacing;
+        float3 guide = guideColour(guideLuma, guideChroma, s, p + shift);
+        float3 colours[3] = { float3(prev.sample(s, p).rgb), float3(next.sample(s, p).rgb), float3(built.sample(s, p).rgb) };
+        if (i == 0) {
+            guideHere = guide;
+            for (int k = 0; k < 3; k++) here[k] = colours[k];
+        }
+        for (int k = 0; k < 3; k++) {
+            float3 d = colours[k] - guide;
+            sums[k] += d;
+            errors[k] += meanAbs(d);
+        }
+    }
+    float3 distances;
+    for (int k = 0; k < 3; k++) distances[k] = 0.1f * (meanAbs(sums[k]) + errors[k]);
+    const float tolerance = 0.03f;
+    float3 weights = exp(-distances * distances / (tolerance * tolerance)) * float3(1.0f, 1.0f, params.hasFlow > 0.5f ? 1.2f : 0.0f);
+    float best = max(weights.x, max(weights.y, weights.z));
+    // Mostly the best one alone: mixing two that both fit would soften the detail.
+    weights *= smoothstep(0.5f * best, best, weights);
+    const float guideWeight = 0.05f;
+    float3 colour = here[0] * weights.x + here[1] * weights.y + here[2] * weights.z + saturate(guideHere) * guideWeight;
+    output.write(float4(colour / (weights.x + weights.y + weights.z + guideWeight), 1.0f), gid);
 }

@@ -2,6 +2,35 @@
 
 All notable changes to the MetalDuck project will be documented in this file.
 
+## [1.3.3] - 2026-12-23
+
+A new interface that is easier for everyone, not only for people who know what every setting does, and cleaner frame generation: large moving objects stay whole, scene cuts are clean, and the picture no longer freezes for a few seconds.
+
+### New interface
+- **Everything in one window.** The whole app is redesigned with Liquid Glass. Every setting is on one page in three groups: Source, Frame generation, and Scaling. The top shows in plain words what will happen, such as "30 → 120 frames a second", next to one big Start button.
+- **Monitor, Guide, and Settings open inside the window.** The Monitor explains the numbers in plain words: whether it runs smoothly, how each moment is made, and what is slowing things down.
+- **Light and dark appearance**, animated icons, and support for Reduce Motion and Reduce Transparency. On macOS 15 the glass is drawn by the app itself.
+- The `+` button saves your current settings as a profile. It used to save the preset you started from.
+
+### Better frame generation
+- **Large moving objects stay whole.** On macOS 26, Apple's interpolation network, running on the Neural Engine, now guides the frames in between. People crossing the screen no longer come out with torn legs or holes. On 3D test scenes the average error fell from 9.1 to 5.4. Keep Artifact guard on Balanced or Strong to use it; Off turns it off.
+- **Clean scene cuts.** Cuts are found when the video fills only part of the screen, and fast camera moves are no longer mistaken for cuts, which froze fast scenes at the video's own frame rate.
+- **No more double images.** Two frames are never mixed together while the motion is still being worked out, and nothing is built across a pause.
+- **Keeps up on a busy Mac.** Motion analysis adapts to how busy the GPU is.
+
+### Fixed
+- **The picture froze for about four seconds, some 15 seconds into a full-screen film.** macOS was changing the display's brightness range. MetalDuck now keeps it steady.
+- **The screen stayed frozen after Stop.** The picture now disappears at once.
+- **Switching desktops.** The picture steps aside when you leave the video and comes back when you return. It used to cover the other desktop or pull you back.
+- Relaunch no longer hangs, and the standard shortcuts (⌘Q, ⌘W, ⌘H, copy and paste) work.
+
+### Lossless FG
+- A second engine: LSFG 3.1 from your own copy of Lossless Scaling, running on Metal. Choose it under Engine; it needs your `Lossless.dll`. Contributed by [kwanLeeFrmVi](https://github.com/kwanLeeFrmVi).
+
+### Known limits
+- Two people passing right in front of each other can merge for a moment, and very fast arms and legs can look soft.
+- A video in a window on a crowded desktop runs at about 100 fps at 4× on an M1 Pro. Full screen holds 120.
+
 ## [1.3.2] - 2026-11-21
 
 Bug fixes for frame generation on full-screen video, found while watching films, trailers and anime with the Anime profile (30 fps capture, 4x, 120 Hz).
