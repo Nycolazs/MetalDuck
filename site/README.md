@@ -29,6 +29,9 @@ railway up --service metalduck
 
 ## Updating for a new release
 
-The version and download links are in `src/App.tsx` (`DOWNLOAD`, and the "Version 1.3.2"
-text). The app screenshots in `public/assets/` come from
-`scripts/generate_mac_mockups.swift` in the repository root.
+The page describes the product, not a release: it names no version, and its download link always
+opens the latest one. Edit it when a feature, requirement or limit changes.
+
+The app screenshots
+(`public/assets/app-*.png`) are captures of the real window, scaled to 1800 px wide. Check
+the Window field before publishing one: it shows the title of an open tab.

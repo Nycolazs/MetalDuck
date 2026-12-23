@@ -1,6 +1,5 @@
 import BlurText from './reactbits/BlurText';
 import CountUp from './reactbits/CountUp';
-import GlareHover from './reactbits/GlareHover';
 import Magnet from './reactbits/Magnet';
 import MetallicPaint from './reactbits/MetallicPaint';
 import PixelTransition from './reactbits/PixelTransition';
@@ -37,51 +36,46 @@ function DownloadButton({ label }: { label: string }) {
   );
 }
 
-const profiles = [
-  { name: 'Anime', use: '24 fps episodes and films', capture: 30, multiplier: 4 },
-  { name: 'Games', use: 'Games that hold 60 but not 120', capture: 60, multiplier: 2 },
-  { name: 'Video', use: '30 fps streams and recordings', capture: 30, multiplier: 2 }
+const uses = [
+  { name: 'Films and anime', text: 'Most films and episodes run at 24 fps, so camera pans judder on a fast screen. The Anime profile fills the gaps up to 120.', capture: 30, multiplier: 4 },
+  { name: 'Games', text: 'For a game that holds 60 fps but not 120. It needs no support from the game, because MetalDuck only looks at the finished picture.', capture: 60, multiplier: 2 },
+  { name: 'Streams and video', text: 'Lifts 30 fps streams and recordings to 60, with light sharpening for compressed video.', capture: 30, multiplier: 2 }
+];
+
+const features = [
+  ['Artifact guard', 'When a scene moves too fast to follow, MetalDuck stays closer to the real frames instead of drawing a bad guess. Choose Off, Balanced or Strong.'],
+  ['Your own profiles', 'Start from Anime, Games or Video, change what you like, and save it as your own.'],
+  ['Dynamic resolution', 'Lowers the render scale when your Mac falls behind, and raises it again when there is headroom.'],
+  ['Live monitor', 'See capture, output and generated frame rates, CPU load and memory while it runs.'],
+  ['Stays out of the way', 'The overlay follows the window, works in full screen, and lets every click through to the app below.'],
+  ['Private by design', 'Everything runs on your Mac. Nothing is recorded to disk or sent anywhere.']
+];
+
+const start = [
+  ['Allow Screen Recording', 'macOS asks the first time. It is how any app sees another window.'],
+  ['Pick a profile and a window', 'Or choose a whole display. The profile sets everything else.'],
+  ['Press Start', 'The smoother picture appears over the original. Keep watching or playing as usual.']
 ];
 
 const steps = [
-  {
-    title: 'Capture',
-    tech: 'ScreenCaptureKit',
-    text: 'Each frame arrives with the time it changed. A 24 fps video under a 30 fps cap keeps its own even 41.7 ms spacing instead of being snapped to a grid.',
-    color: 'rgba(90, 162, 255, 0.22)'
-  },
-  {
-    title: 'Measure the motion',
-    tech: 'Vision optical flow',
-    text: "Apple's Vision framework estimates how every part of the picture moved, forward and backward, in about 20 ms per pair on an M1 Pro.",
-    color: 'rgba(90, 162, 255, 0.22)'
-  },
-  {
-    title: 'Build the frame',
-    tech: 'Metal',
-    text: 'One compute shader moves the older frame forward and the newer one back to the exact moment on screen. Where the two disagree, it blends instead of showing a broken warp.',
-    color: 'rgba(255, 122, 46, 0.22)'
-  },
-  {
-    title: 'Upscale',
-    tech: 'MetalFX Spatial',
-    text: 'MetalFX scales the finished frame, so the upscaler works on the picture you actually watch.',
-    color: 'rgba(255, 122, 46, 0.22)'
-  }
+  { title: 'Capture', tech: 'ScreenCaptureKit', text: 'MetalDuck watches the window you chose and keeps each new frame, with the time it appeared.', color: 'rgba(90, 162, 255, 0.22)' },
+  { title: 'Follow the motion', tech: 'Vision and Metal', text: 'It compares two real frames and works out how each part of the picture moved between them.', color: 'rgba(90, 162, 255, 0.22)' },
+  { title: 'Build the frames between', tech: 'Metal', text: 'Every part is moved to where it should be at that moment, taking hidden background from the frame that shows it.', color: 'rgba(255, 122, 46, 0.22)' },
+  { title: 'Upscale and show', tech: 'MetalFX', text: 'The finished frame is scaled to your screen and drawn in the overlay, in step with the display.', color: 'rgba(255, 122, 46, 0.22)' }
 ];
 
 const limits = [
-  ['The picture runs a little behind', 'About one captured frame plus 25 ms. The next real frame has to arrive before the ones in between can be drawn.'],
-  ['Very fast, small objects can smear', 'Something small that moves more than about 45 pixels between two captures is often missed, and that spot falls back to a blend.'],
-  ['Covered windows may pause', 'Video keeps playing under the overlay, but some page animations stop when their window is covered, so there is nothing new to interpolate.'],
+  ['The picture runs a little behind', 'The next real frame has to arrive before the ones in between can be drawn. For a 24 fps film that is roughly 115 to 130 ms, so it suits watching more than competitive play.'],
+  ['Very fast action is harder', 'Motion is estimated from the picture alone, so quick, chaotic scenes can still show small artifacts around moving edges.'],
+  ['Covered windows may pause', 'Video keeps playing under the overlay, but some page animations stop when their window is covered.'],
   ['Protected video shows black', "Some DRM-protected players can't be captured by any app, MetalDuck included."]
 ];
 
 const faqs = [
+  ['Which Macs does it run on?', 'Any Mac with Apple silicon (M1 or later) and macOS 15 or later. A 120 Hz display shows the most benefit, and 2× generation also helps on a 60 Hz screen when the source is 30 fps.'],
   ["macOS says it can't check the app. How do I open it?", 'MetalDuck isn\'t notarized by Apple yet. Open the disk image, drag MetalDuck to Applications and open it once. When macOS stops it, go to System Settings, then Privacy & Security, and click Open Anyway next to MetalDuck.'],
   ['Why does it ask for Screen Recording?', "That is how any app reads another window's picture on macOS. Without it the capture stays empty. Nothing is recorded to disk or sent anywhere."],
   ['How do I stop it if the overlay covers everything?', 'Press Control-Option-Command-Escape. It always stops scaling, from any app. You can also set your own shortcut, or use Stop in the menu bar.'],
-  ['Does it work with games?', 'Yes, with any game that runs in a window or on a display MetalDuck can capture. Because it only sees the finished picture, it works without game support, with the limits above.'],
   ['Is it really free?', 'Yes. MetalDuck is open source under the MIT license. The code, the issues and every release are on GitHub.']
 ];
 
@@ -96,9 +90,9 @@ export default function App() {
           <span>MetalDuck</span>
         </a>
         <nav aria-label="Sections">
+          <a href="#uses">What it's for</a>
+          <a href="#features">Features</a>
           <a href="#how">How it works</a>
-          <a href="#measured">Measured</a>
-          <a href="#limits">Limits</a>
           <a href="#faq">FAQ</a>
         </nav>
         <a className="nav-download" href={DOWNLOAD}>Download</a>
@@ -124,7 +118,7 @@ export default function App() {
           <div className="hero-copy">
             <div className="h1" role="heading" aria-level={1}>
               <BlurText
-                text="Turn a 24 fps video into 120 frames on your Mac."
+                text="Smoother, sharper video and games on your Mac."
                 animateBy="words"
                 direction="top"
                 delay={70}
@@ -132,14 +126,14 @@ export default function App() {
               />
             </div>
             <p className="lede">
-              MetalDuck captures a window or your whole display, builds the frames in between the real ones, and
-              upscales the picture with MetalFX. It runs on any app, no game or player support needed.
+              MetalDuck adds the missing frames to whatever is on your screen and upscales the picture. It works
+              with any window, from films and anime to games.
             </p>
             <div className="actions">
               <DownloadButton label="Download for Mac" />
               <a className="ghost" href={REPO}>Read the source</a>
             </div>
-            <p className="fine">Free and MIT licensed. Version 1.3.2, for Apple silicon Macs on macOS 15 or later.</p>
+            <p className="fine">Free and open source. For Apple silicon Macs on macOS 15 or later.</p>
           </div>
           <div className="hero-metal" aria-hidden="true">
             <MetallicPaint
@@ -157,20 +151,20 @@ export default function App() {
           <FrameDemo />
         </section>
 
-        <section className="profiles" aria-labelledby="profiles-title">
+        <section id="uses" aria-labelledby="uses-title">
           <div className="section-head">
-            <h2 id="profiles-title">Pick a profile, choose a window, press Start.</h2>
-            <p>Each profile is a starting point you can change. Output is always capture rate times the multiplier, so the number is never a guess.</p>
+            <h2 id="uses-title">For what you watch and play</h2>
+            <p>There is a built-in profile for each. The sum on the right is the most frames it captures a second, times the multiplier: the rate you see.</p>
           </div>
-          <ul className="profile-list">
-            {profiles.map(p => (
-              <li key={p.name}>
-                <span className="profile-name">{p.name}</span>
-                <span className="profile-for">{p.use}</span>
-                <span className="profile-math">
-                  {p.capture} × {p.multiplier} ={' '}
+          <ul className="use-list">
+            {uses.map(u => (
+              <li key={u.name}>
+                <h3>{u.name}</h3>
+                <p>{u.text}</p>
+                <span className="use-math">
+                  {u.capture} × {u.multiplier} ={' '}
                   <b>
-                    <CountUp mode="count" from={p.capture} to={p.capture * p.multiplier} duration={1.4} suffix=" fps" />
+                    <CountUp mode="count" from={u.capture} to={u.capture * u.multiplier} duration={1.4} suffix=" fps" />
                   </b>
                 </span>
               </li>
@@ -178,10 +172,66 @@ export default function App() {
           </ul>
         </section>
 
+        <section id="features" aria-labelledby="features-title">
+          <div className="section-head">
+            <h2 id="features-title">Smoother motion, sharper picture</h2>
+          </div>
+          <div className="jobs">
+            <SpotlightCard className="job" spotlightColor="rgba(255, 122, 46, 0.22)">
+              <h3>Frame generation</h3>
+              <p>Draws one, two or three new frames between every pair of real ones, so motion looks fluid instead of stepping. 2×, 3× or 4×.</p>
+            </SpotlightCard>
+            <SpotlightCard className="job" spotlightColor="rgba(90, 162, 255, 0.22)">
+              <h3>Upscaling</h3>
+              <p>Uses Apple's MetalFX to scale a smaller window up to your screen, with sharpening you control.</p>
+            </SpotlightCard>
+          </div>
+          <ul className="feature-list">
+            {features.map(([title, text]) => (
+              <li key={title}>
+                <h3>{title}</h3>
+                <p>{text}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section aria-labelledby="start-title">
+          <div className="section-head">
+            <h2 id="start-title">Running in a minute</h2>
+          </div>
+          <ol className="start-list">
+            {start.map(([title, text], i) => (
+              <li key={title}>
+                <span className="step-number">{i + 1}</span>
+                <h3>{title}</h3>
+                <p>{text}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <section className="app" aria-labelledby="app-title">
+          <div className="section-head">
+            <h2 id="app-title">One window for everything</h2>
+            <p>The controls and a live monitor share the same window. The picture itself appears in an overlay over the source, and clicks pass straight through to it.</p>
+          </div>
+          <div className="screens">
+            <figure>
+              <img src="/assets/app-controls.png" alt="MetalDuck's control window with the Anime profile: capture, frame generation, artifact guard, scaling and dynamic resolution" width="1800" height="1035" loading="lazy" />
+              <figcaption>Every setting on one page, with the result spelled out: 30 × 4 = 120 fps.</figcaption>
+            </figure>
+            <figure className="screen-side">
+              <img src="/assets/app-monitor.png" alt="MetalDuck's Monitor page, with frame rate and CPU charts, pipeline health and an event log" width="1800" height="973" loading="lazy" />
+              <figcaption>The Monitor charts capture, output and generated frame rates, CPU and memory, and shows how each frame was made.</figcaption>
+            </figure>
+          </div>
+        </section>
+
         <section className="how" id="how" aria-labelledby="how-title">
           <div className="section-head">
             <h2 id="how-title">How a frame gets made</h2>
-            <p>MetalDuck never gets motion vectors from the app it watches. It measures the motion itself, between two real frames, and draws the moments in between.</p>
+            <p>MetalDuck never gets motion vectors from the app it watches. It works the motion out from the picture, which is why it runs with anything you can see on screen.</p>
           </div>
           <ol className="pipeline">
             {steps.map((step, i) => (
@@ -197,70 +247,10 @@ export default function App() {
           </ol>
         </section>
 
-        <section className="app" aria-labelledby="app-title">
-          <div className="section-head">
-            <h2 id="app-title">One window for everything</h2>
-            <p>The controls and a live monitor share the same window. The picture itself appears in an overlay over the source, and clicks pass straight through to it.</p>
-          </div>
-          <div className="screens">
-            <figure>
-              <GlareHover width="100%" height="auto" background="transparent" borderColor="transparent" borderRadius="18px" glareOpacity={0.25} glareSize={260}>
-                <img src="/assets/laptop-controls.png" alt="MetalDuck's control window on a MacBook, showing capture, frame generation and scaling settings" width="1000" height="640" loading="lazy" />
-              </GlareHover>
-              <figcaption>Capture, frame generation, scaling and dynamic resolution, with the result spelled out: 30 × 4 = 120 fps.</figcaption>
-            </figure>
-            <figure>
-              <GlareHover width="100%" height="auto" background="transparent" borderColor="transparent" borderRadius="18px" glareOpacity={0.25} glareSize={260}>
-                <img src="/assets/laptop-monitor.png" alt="MetalDuck's Monitor page on a MacBook, with frame rate and CPU charts and an event log" width="1000" height="640" loading="lazy" />
-              </GlareHover>
-              <figcaption>The Monitor shows capture, output and generated rates, CPU and memory, and whether each frame was warped or blended.</figcaption>
-            </figure>
-          </div>
-        </section>
-
-        <section className="measured" id="measured" aria-labelledby="measured-title">
-          <div className="section-head">
-            <h2 id="measured-title">Measured, not promised</h2>
-            <p>Numbers from building version 1.3 on an M1 Pro: a 24 fps source, the Anime profile, 4× generation.</p>
-          </div>
-          <div className="measured-grid">
-            <table>
-              <caption className="visually-hidden">Before and after the 1.3 frame pipeline</caption>
-              <thead>
-                <tr><th scope="col" /><th scope="col">Before</th><th scope="col">1.3</th></tr>
-              </thead>
-              <tbody>
-                <tr><th scope="row">Time between captured frames</th><td data-label="Before">33, 33, 33, then 67 ms</td><td data-label="1.3">41–42 ms</td></tr>
-                <tr><th scope="row">Frames that reached the display</th><td data-label="Before">112–116 a second</td><td data-label="1.3">118–120 a second</td></tr>
-                <tr><th scope="row">Average error of one motion step</th><td data-label="Before">2–3 ms</td><td data-label="1.3">0.4–1.2 ms</td></tr>
-              </tbody>
-            </table>
-            <div className="psnr">
-              <h3>How close the in-between frame is to the real one</h3>
-              <p>A 40 px move, compared offline with a frame rendered at the true halfway point. Higher is closer.</p>
-              <dl className="bars">
-                {[
-                  ['MetalDuck 1.3', 33.3],
-                  ['Previous pipeline', 29.4],
-                  ['Plain crossfade', 25.9]
-                ].map(([label, value]) => (
-                  <div key={label as string}>
-                    <dt>{label}</dt>
-                    <dd>
-                      <span className="bar" style={{ ['--v' as string]: value }} />
-                      <CountUp mode="count" from={20} to={value as number} decimals={1} duration={1.2} suffix=" dB" />
-                    </dd>
-                  </div>
-                ))}
-              </dl>
-            </div>
-          </div>
-        </section>
-
         <section className="limits" id="limits" aria-labelledby="limits-title">
           <div className="section-head">
-            <h2 id="limits-title">What it can't do</h2>
-            <p>Desktop capture has no depth and no per-pixel motion from the game. Here is what that means in practice.</p>
+            <h2 id="limits-title">Good to know</h2>
+            <p>MetalDuck works from the finished picture, not from inside the app. These are the trade-offs.</p>
           </div>
           <ul className="limit-list">
             {limits.map(([title, text]) => (
@@ -296,7 +286,7 @@ export default function App() {
           <h2 id="closing-title">
             <ShinyText text="Give your Mac a smoother picture." color="#ffffff" shineColor="#9fc7ff" speed={3.2} />
           </h2>
-          <DownloadButton label="Download MetalDuck 1.3.2" />
+          <DownloadButton label="Download MetalDuck" />
           <p className="fine">Requires an Apple silicon Mac with macOS 15 or later.</p>
         </section>
       </main>
