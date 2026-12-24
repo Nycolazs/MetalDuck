@@ -20,12 +20,8 @@ Then open http://localhost:4173.
 ## Deploy
 
 The site is hosted on Railway. The `Dockerfile` builds the app and serves `dist/` with Caddy
-on the port Railway provides.
-
-```bash
-cd site
-railway up --service metalduck
-```
+on the port Railway provides. The service follows the `main` branch with `/site` as its root
+directory, so merging to `main` publishes the site.
 
 ## Updating for a new release
 
