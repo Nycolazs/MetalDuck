@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import BlurText from './reactbits/BlurText';
 import CountUp from './reactbits/CountUp';
 import Magnet from './reactbits/Magnet';
@@ -37,7 +38,7 @@ function DownloadButton({ label }: { label: string }) {
 }
 
 const uses = [
-  { name: 'Films and anime', text: 'Most films and episodes run at 24 fps, so camera pans judder on a fast screen. The Anime profile fills the gaps up to 120.', capture: 30, multiplier: 4 },
+  { name: 'Films and anime', text: 'At 30 fps, camera pans judder on a fast screen. The Anime profile fills the gaps up to 120.', capture: 30, multiplier: 4 },
   { name: 'Games', text: 'For a game that holds 60 fps but not 120. It needs no support from the game, because MetalDuck only looks at the finished picture.', capture: 60, multiplier: 2 },
   { name: 'Streams and video', text: 'Lifts 30 fps streams and recordings to 60, with light sharpening for compressed video.', capture: 30, multiplier: 2 }
 ];
@@ -65,7 +66,7 @@ const steps = [
 ];
 
 const limits = [
-  ['The picture runs a little behind', 'The next real frame has to arrive before the ones in between can be drawn. For a 24 fps film that is roughly 115 to 130 ms, so it suits watching more than competitive play.'],
+  ['The picture runs a little behind', 'The next real frame has to arrive before the ones in between can be drawn. For 30 fps video that is roughly 105 to 120 ms, so it suits watching more than competitive play.'],
   ['Very fast action is harder', 'Motion is estimated from the picture alone, so quick, chaotic scenes can still show small artifacts around moving edges.'],
   ['Covered windows may pause', 'Video keeps playing under the overlay, but some page animations stop when their window is covered.'],
   ['Protected video shows black', "Some DRM-protected players can't be captured by any app, MetalDuck included."]
@@ -79,24 +80,68 @@ const faqs = [
   ['Is it really free?', 'Yes. MetalDuck is open source under the MIT license. The code, the issues and every release are on GitHub.']
 ];
 
+function Header() {
+  const [open, setOpen] = useState(false);
+  const header = useRef<HTMLElement>(null);
+  const toggle = useRef<HTMLButtonElement>(null);
+
+  // On phones the section links live in a menu. Escape or a tap outside closes it.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      setOpen(false);
+      toggle.current?.focus();
+    };
+    const onPointer = (event: PointerEvent) => {
+      if (!header.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('keydown', onKey);
+    document.addEventListener('pointerdown', onPointer);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('pointerdown', onPointer);
+    };
+  }, [open]);
+
+  const close = () => setOpen(false);
+
+  return (
+    <header className="nav" ref={header}>
+      <a className="brand" href="#top" aria-label="MetalDuck home" onClick={close}>
+        <img src="/assets/duck.png" alt="" width="34" height="34" />
+        <span>MetalDuck</span>
+      </a>
+      <nav id="site-menu" aria-label="Sections" data-open={open || undefined}>
+        <a href="#uses" onClick={close}>What it's for</a>
+        <a href="#features" onClick={close}>Features</a>
+        <a href="#how" onClick={close}>How it works</a>
+        <a href="#faq" onClick={close}>FAQ</a>
+      </nav>
+      <a className="nav-download" href={DOWNLOAD}>Download</a>
+      <button
+        ref={toggle}
+        className="nav-toggle"
+        type="button"
+        aria-label="Menu"
+        aria-expanded={open}
+        aria-controls="site-menu"
+        onClick={() => setOpen(o => !o)}
+      >
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+          <path d={open ? 'M6 6l12 12M18 6L6 18' : 'M4 7h16M4 12h16M4 17h16'} />
+        </svg>
+      </button>
+    </header>
+  );
+}
+
 export default function App() {
   return (
     <>
       <a className="skip" href="#main">Skip to content</a>
 
-      <header className="nav">
-        <a className="brand" href="#top" aria-label="MetalDuck home">
-          <img src="/assets/duck.png" alt="" width="34" height="34" />
-          <span>MetalDuck</span>
-        </a>
-        <nav aria-label="Sections">
-          <a href="#uses">What it's for</a>
-          <a href="#features">Features</a>
-          <a href="#how">How it works</a>
-          <a href="#faq">FAQ</a>
-        </nav>
-        <a className="nav-download" href={DOWNLOAD}>Download</a>
-      </header>
+      <Header />
 
       <main id="main">
         <section className="hero" id="top">

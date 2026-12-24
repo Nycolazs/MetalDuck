@@ -1,10 +1,10 @@
-// The live demo: one duck moving at a 24 fps source's rate, and the same motion as
+// The live demo: one duck moving at a 30 fps source's rate, and the same motion as
 // MetalDuck shows it, with capture capped at 30 fps and the chosen multiplier.
 // Blue marks are captured frames; orange marks are frames built between them.
 
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
-const SOURCE_FPS = 24;
+const SOURCE_FPS = 30;
 const CAPTURE_CAP = 30;
 const PERIOD = 2.6;
 const BLUE = '#5aa2ff';
@@ -153,7 +153,7 @@ export default function FrameDemo() {
   const out = outputFor(multiplier);
   const note =
     multiplier === 1
-      ? 'Frame generation off: you see only the 24 frames the source delivers.'
+      ? `Frame generation off: you see only the ${SOURCE_FPS} frames the source delivers.`
       : `Capture capped at ${CAPTURE_CAP} fps, ${multiplier}× generation: ${CAPTURE_CAP} × ${multiplier} = ${out} frames a second.` +
         (out > refresh ? ` This display shows ${refresh} of them.` : '');
 
@@ -195,7 +195,7 @@ export default function FrameDemo() {
       <div className="lane">
         <div className="lane-label">
           <span className="dot dot-capture" />
-          Your source<b>24 fps</b>
+          Your source<b>{SOURCE_FPS} fps</b>
         </div>
         <canvas ref={sourceRef} aria-hidden="true" />
       </div>
