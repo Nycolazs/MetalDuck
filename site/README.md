@@ -4,7 +4,7 @@ The landing page at https://metalduck-production.up.railway.app.
 
 It is a small React app (Vite + TypeScript). The animated pieces come from
 [React Bits](https://reactbits.dev); see `src/reactbits/NOTICE.md`. The demo near the top
-(`src/FrameDemo.tsx`) draws a 24 fps source and the same motion with MetalDuck's
+(`src/FrameDemo.tsx`) draws a 30 fps source and the same motion with MetalDuck's
 in-between frames, at the real rates.
 
 ## Run it locally
